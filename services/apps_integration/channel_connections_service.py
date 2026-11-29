@@ -450,6 +450,28 @@ async def subscribe_waba_to_app(waba_id: str, access_token: str) -> None:
         raise MetaSendError(f"Failed to subscribe WhatsApp account {waba_id} to webhooks")
 
 
+async def register_whatsapp_phone_number(phone_number_id: str, access_token: str, pin: str) -> bool:
+    """A number added as a new number in Embedded Signup must be registered
+    with Cloud API before it can send messages. `pin` becomes the number's
+    two-step verification PIN. Numbers from the WhatsApp Business app (QR
+    code) flow are already registered and must skip this. Returns False on
+    failure; the caller logs it rather than failing the whole connect, since
+    a retry of an already-registered number also errors here."""
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            f"{GRAPH_API_BASE_URL}/{phone_number_id}/register",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"messaging_product": "whatsapp", "pin": pin},
+        )
+    if resp.status_code >= 400:
+        logger.warning(
+            "whatsapp_connect.register_failed phone_number_id=%s status=%d body=%s",
+            phone_number_id, resp.status_code, resp.text,
+        )
+        return False
+    return True
+
+
 async def unsubscribe_page_from_app(page_id: str, page_access_token: str) -> None:
     """Works for a Page id or a WABA id — both use DELETE /{id}/subscribed_apps."""
     try:
@@ -899,15 +921,40 @@ async def send_owner_reply_to_channel(
 async def connect_whatsapp_embedded(
     db: AsyncIOMotorDatabase, company_id: str, code: str, phone_number_id: str, waba_id: str,
 ) -> ChannelConnectionDoc:
-    """Full Embedded Signup pipeline: code -> long-lived token -> subscribe
-    the WABA -> save. `phone_number_id`/`waba_id` come from the frontend's
-    WA_EMBEDDED_SIGNUP postMessage event, not looked up here — Meta's own
-    signup wizard is what let the user pick/create them."""
+    """Full Embedded Signup pipeline: code -> token -> subscribe the WABA ->
+    save. `phone_number_id`/`waba_id` come from the frontend's
+    WA_EMBEDDED_SIGNUP postMessage event. The WhatsApp Business app (QR code)
+    flow only sends `waba_id`, so the number is then looked up on the WABA."""
     try:
-        short_lived = await _exchange_code_for_short_lived_user_token(code)
-        access_token = await _exchange_for_long_lived_user_token(short_lived)
+        access_token = await _exchange_code_for_short_lived_user_token(code)
     except MetaOAuthExchangeError as exc:
         raise ChannelOAuthError(str(exc)) from exc
+    # Embedded Signup's code exchange returns a business token whose lifetime
+    # comes from the Login for Business configuration, so it may not accept a
+    # long-lived exchange. Upgrade it when Meta allows, keep it otherwise.
+    try:
+        access_token = await _exchange_for_long_lived_user_token(access_token)
+    except MetaOAuthExchangeError:
+        logger.info("whatsapp_connect.long_lived_exchange_skipped waba_id=%s", waba_id)
+
+    extra_fields: dict[str, Any] = {"waba_id": waba_id}
+    if not phone_number_id:
+        # WhatsApp Business app (QR code) flow: the number is already
+        # registered on the app, so only look it up.
+        phone_number_id = await _fetch_waba_phone_number_id(waba_id, access_token)
+        if not phone_number_id:
+            raise ChannelOAuthError(
+                "WhatsApp connected, but we couldn't find a phone number on that account. "
+                "Please try again."
+            )
+        extra_fields["business_app_coexistence"] = True
+    else:
+        # New-number flow: register with Cloud API so the bot can send.
+        # The PIN is kept (encrypted) because Meta asks for it again if the
+        # number is ever re-registered.
+        pin = f"{secrets_module.randbelow(1_000_000):06d}"
+        if await register_whatsapp_phone_number(phone_number_id, access_token, pin):
+            extra_fields["registration_pin"] = encrypt_token(pin)
 
     # Required, not best-effort: without this subscription no incoming
     # message ever reaches our webhook, so saving the connection anyway
@@ -925,8 +972,30 @@ async def connect_whatsapp_embedded(
     return await save_channel_connection(
         db, company_id, ChannelType.whatsapp, phone_number_id, access_token,
         display_name or phone_number_id,
-        extra_fields={"waba_id": waba_id},
+        extra_fields=extra_fields,
     )
+
+
+async def _fetch_waba_phone_number_id(waba_id: str, access_token: str) -> str:
+    """The WhatsApp Business app (coexistence) flow's finish event only gives
+    the WABA, so read its phone number here. A coexistence WABA holds the one
+    number that was on the app."""
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(
+            f"{GRAPH_API_BASE_URL}/{waba_id}/phone_numbers",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params={"fields": "id,display_phone_number,verified_name"},
+        )
+    if resp.status_code >= 400:
+        logger.warning(
+            "whatsapp_connect.phone_lookup_failed waba_id=%s status=%d body=%s",
+            waba_id, resp.status_code, resp.text,
+        )
+        return ""
+    numbers = resp.json().get("data") or []
+    if len(numbers) > 1:
+        logger.info("whatsapp_connect.multiple_numbers waba_id=%s count=%d", waba_id, len(numbers))
+    return str(numbers[0].get("id", "")) if numbers else ""
 
 
 async def _fetch_whatsapp_display_name(phone_number_id: str, access_token: str) -> str:
