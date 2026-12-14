@@ -615,3 +615,23 @@ async def send_new_lead_email(
         )
         if response.status_code >= 400:
             raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
+
+
+async def send_lead_email_otp_email(to_email: str, company_name: str, otp: str) -> None:
+    """Verification code for an extra address an account owner wants new-lead
+    emails sent to (Lead Email Notifications in User Settings)."""
+    from html import escape
+
+    html_body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #e5e7eb;border-radius:8px;">
+        <h2 style="color:#1f2937;margin-bottom:4px;">Verify this email for lead notifications</h2>
+        <p style="color:#6b7280;margin-bottom:24px;"><strong>{escape(company_name)}</strong> wants to send new-lead notifications from their AI assistant to this address. Enter the code below in their dashboard to confirm.</p>
+        <div style="background:#f3f4f6;border-radius:8px;padding:20px;text-align:center;margin-bottom:24px;">
+            <span style="font-size:36px;font-weight:bold;letter-spacing:12px;color:#111827;">{otp}</span>
+        </div>
+        <p style="color:#6b7280;font-size:13px;">This code expires in <strong>10 minutes</strong>. Do not share it with anyone outside your team.</p>
+        <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">
+        <p style="color:#9ca3af;font-size:12px;">If you didn't expect this, you can safely ignore this email — nothing will be sent to you unless the code is entered.</p>
+    </div>
+    """
+    await _send_resend_email(to_email, "Your lead notification verification code", html_body)

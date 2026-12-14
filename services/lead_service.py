@@ -33,21 +33,20 @@ def _has(field: str) -> dict:
     return {field: {"$exists": True, "$nin": [None, ""]}}
 
 
-# A lead is worth emailing only with at least two of name / email / phone:
-# name+email, name+phone, or email+phone. A lone name or lone phone isn't enough.
-_EMAILABLE_LEAD = {"$or": [
-    {**_has("name"), **_has("email")},
-    {**_has("name"), **_has("phone")},
-    {**_has("email"), **_has("phone")},
-]}
+# Same rule that decides whether a lead exists at all (chat_router's
+# _persist_exchange): an email or a phone number. A lone name isn't a lead.
+_EMAILABLE_LEAD = {"$or": [_has("email"), _has("phone")]}
 
 
 async def maybe_email_owner_new_lead(
     db: AsyncIOMotorDatabase, company_id: str, session_id: str,
 ) -> None:
-    """Email the lead to the account owner's signup email — once per lead, the
-    first time it has at least two of name / email / phone. Safe to call on
+    """Email the lead to the company's lead-notification addresses (the signup
+    email, plus any extra verified ones on the Advanced plan — see
+    lead_notification_service.get_recipients) — once per lead, the first time
+    it has an email or a phone number. Safe to call on
     every lead update. Never raises — a failed email must not affect the chat."""
+    from services.lead_notification_service import get_recipients
     from utils.email import send_new_lead_email
 
     try:
@@ -69,30 +68,43 @@ async def maybe_email_owner_new_lead(
         if not lead:
             return  # not complete enough yet, or already emailed
 
-        owner = await db["users"].find_one(
-            {"_id": ObjectId(company_id)}, {"email": 1, "company_name": 1},
-        )
-        if not owner or not owner.get("email"):
+        recipients, company_name = await get_recipients(db, company_id)
+        if not recipients:
+            # Every address is switched off (Advanced plan) — nothing to send.
+            logger.info("lead.email_no_recipients company_id=%s lead_id=%s", company_id, lead["_id"])
             return
 
-        try:
-            await send_new_lead_email(
-                to_email=owner["email"],
-                company_name=owner.get("company_name") or "there",
-                lead_name=lead.get("name"),
-                lead_email=lead.get("email"),
-                lead_phone=lead.get("phone"),
-                lead_message=lead.get("message"),
-                created_at=lead.get("created_at"),
-                lead_id=str(lead["_id"]),
-            )
-        except Exception:
-            # Release the flag so the next chat turn retries the email.
+        # One email per address, so recipients don't see each other and one
+        # bad address doesn't stop the rest.
+        delivered = 0
+        for to_email in recipients:
+            try:
+                await send_new_lead_email(
+                    to_email=to_email,
+                    company_name=company_name,
+                    lead_name=lead.get("name"),
+                    lead_email=lead.get("email"),
+                    lead_phone=lead.get("phone"),
+                    lead_message=lead.get("message"),
+                    created_at=lead.get("created_at"),
+                    lead_id=str(lead["_id"]),
+                )
+                delivered += 1
+            except Exception:
+                logger.warning(
+                    "lead.email_failed company_id=%s lead_id=%s", company_id, lead["_id"], exc_info=True,
+                )
+        if not delivered:
+            # Nobody got it — release the flag so the next chat turn retries.
+            # (If some did, keep it: a retry would send them a duplicate.)
             await db["leads"].update_one(
                 {"_id": lead["_id"]}, {"$set": {"owner_email_sent": False}},
             )
-            raise
-        logger.info("lead.email_sent company_id=%s lead_id=%s", company_id, lead["_id"])
+            return
+        logger.info(
+            "lead.email_sent company_id=%s lead_id=%s recipients=%d delivered=%d",
+            company_id, lead["_id"], len(recipients), delivered,
+        )
     except Exception:
         logger.warning("lead.email_failed company_id=%s", company_id, exc_info=True)
 

@@ -880,17 +880,29 @@ async def _persist_exchange(
             await notification_service.create_chat_notification(db, company_id, session_id)
 
         # ── 5. Upsert into the `leads` collection only when a contact method exists ─
-        # A name alone is not actionable — only write to `leads` once we have
-        # phone or email so the dashboard doesn't show incomplete lead records.
+        # A lead needs an email or a phone number — a name alone isn't
+        # actionable, so it stays on the chat session (lead_name, saved above)
+        # until a contact method arrives in a later turn.
         if lead_info.has_any:
-            # Merge with session-accumulated lead so a name captured in a prior
-            # turn is included even when the current message only has phone/email.
-            session = get_session(f"{company_id}:{session_id}")
-            effective_name  = lead_info.name  or (session.lead_name  if session else None)
-            effective_phone = lead_info.phone or (session.lead_phone if session else None)
-            effective_email = lead_info.email or (session.lead_email if session else None)
+            # Merge with what earlier turns of this conversation already saved
+            # on the session document, so a name (or inquiry) given before the
+            # email/phone still ends up on the lead. Read from MongoDB rather
+            # than the in-memory session cache, which a restart or a different
+            # worker wouldn't have.
+            saved = await db["chat_sessions"].find_one(
+                {"company_id": company_id, "session_id": session_id},
+                {"lead_name": 1, "lead_phone": 1, "lead_email": 1, "lead_message": 1},
+            ) or {}
+            effective_name  = lead_info.name  or saved.get("lead_name")
+            effective_phone = lead_info.phone or saved.get("lead_phone")
+            effective_email = lead_info.email or saved.get("lead_email")
 
-            effective_inquiry = lead_info.inquiry
+            if not (effective_phone or effective_email):
+                logger.info(
+                    "chat.lead.skipped_no_contact company_id=%s session_id=%s",
+                    company_id, session_id,
+                )
+                return
 
             lead_set: dict = {"updated_at": now}
             if effective_name:
@@ -899,19 +911,26 @@ async def _persist_exchange(
                 lead_set["phone"] = effective_phone
             if effective_email:
                 lead_set["email"] = effective_email
-            if effective_inquiry:
-                lead_set["message"] = effective_inquiry
+
+            lead_insert: dict = {
+                "company_id":   company_id,
+                "session_id":   session_id,
+                "is_contacted": False,
+                "created_at":   now,
+            }
+            # This turn's inquiry wins; otherwise a brand-new lead picks up the
+            # inquiry an earlier turn saved on the session. (A field can't be in
+            # both $set and $setOnInsert, hence the either/or.)
+            if lead_info.inquiry:
+                lead_set["message"] = lead_info.inquiry
+            elif saved.get("lead_message"):
+                lead_insert["message"] = saved["lead_message"]
 
             existing_lead = await db["leads"].find_one_and_update(
                 {"company_id": company_id, "session_id": session_id},
                 {
                     "$set": lead_set,
-                    "$setOnInsert": {
-                        "company_id":   company_id,
-                        "session_id":   session_id,
-                        "is_contacted": False,
-                        "created_at":   now,
-                    },
+                    "$setOnInsert": lead_insert,
                 },
                 upsert=True,
                 return_document=ReturnDocument.BEFORE,
@@ -935,8 +954,8 @@ async def _persist_exchange(
                         new_lead.get("email") or new_lead.get("phone"),
                     )
 
-            # Email the lead to the account owner once it has at least two of
-            # name / email / phone (checked on every update, sent only once).
+            # Email the lead to the account owner — once per lead, as soon as
+            # it exists (i.e. has an email or phone).
             # Runs in the background so the chat reply isn't delayed.
             task = asyncio.create_task(
                 lead_service.maybe_email_owner_new_lead(db, company_id, session_id)

@@ -15,6 +15,7 @@ from routers import (
     dashboard_router,
     invite_router,
     knowledge_router,
+    lead_notification_router,
     lead_router,
     meta_webhook_router,
     notification_router,
@@ -29,6 +30,7 @@ from routers import (
 from routers.chat_router import widget_router
 from services.admin.admin_auth import seed_super_admin
 from services.apps_integration import ensure_channel_connection_indexes
+from services.lead_notification_service import ensure_indexes as ensure_lead_notification_indexes
 from services.subscription.subscription_service import (
     process_overdue_subscriptions,
     send_ending_soon_reminders,
@@ -85,6 +87,7 @@ async def lifespan(app: FastAPI):
     await connect_to_mongo()
     await seed_super_admin(get_database())
     await ensure_channel_connection_indexes(get_database())
+    await ensure_lead_notification_indexes(get_database())
     reminder_task = asyncio.create_task(_subscription_reminder_loop())
     overdue_task  = asyncio.create_task(_overdue_check_loop())
     yield
@@ -115,6 +118,7 @@ app.include_router(knowledge_router.router, prefix="/api/v1")
 app.include_router(appointments_router.router, prefix="/api")
 app.include_router(user_profile_router.router, prefix="/api")
 app.include_router(lead_router.router, prefix="/api/v1")
+app.include_router(lead_notification_router.router, prefix="/api/v1")
 app.include_router(sales_lead_router.router, prefix="/api/v1")
 app.include_router(widget_settings.router, prefix="/api/v1")
 app.include_router(upload_router.router, prefix="/api/v1")
