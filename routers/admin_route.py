@@ -26,7 +26,9 @@ from schemas.admin_lead_schema import (
     AdminLeadContactedUpdate,
 )
 from schemas.admin_notification_schema import AdminNotificationsResponse
+from schemas.admin_channels_schema import AdminCompanyChannelsResponse
 from services.admin import admin_service, admin_chat_service, admin_lead_service, admin_notification_service
+from services.admin import admin_channels_service
 from services.admin.admin_auth import signin, get_current_admin, require_super_admin
 from services.chatbot.ws_manager import ws_manager
 from services import token_usage_service
@@ -210,6 +212,21 @@ async def company_token_usage(
     _: dict[str, Any] = Depends(get_current_admin),
 ):
     return await token_usage_service.get_company_usage(db, company_id)
+
+
+# ── Widget & channels (per company) ───────────────────────────────────────────
+
+@router.get(
+    "/users/{company_id}/channels",
+    response_model=AdminCompanyChannelsResponse,
+    summary="Website widget status and connected Facebook / Instagram / WhatsApp accounts",
+)
+async def company_channels(
+    company_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    _: dict[str, Any] = Depends(get_current_admin),
+):
+    return await admin_channels_service.get_company_channels(db, company_id)
 
 
 # ── Leads (cross-company, any staff role) ─────────────────────────────────────
