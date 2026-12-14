@@ -20,6 +20,7 @@ from typing import Any
 from langchain_core.documents import Document
 from config import settings
 from services.chatbot.llm import embeddings
+from services.token_usage_service import usage_scope
 
 logger = logging.getLogger(__name__)
 
@@ -93,13 +94,16 @@ async def upsert_to_pinecone(
     import os
     os.environ["PINECONE_API_KEY"] = settings.PINECONE_API_KEY
 
-    await asyncio.to_thread(
-        PineconeVectorStore.from_documents,
-        documents,
-        embeddings,
-        index_name=settings.PINECONE_INDEX,
-        namespace=company_id,           # each company is fully isolated
-    )
+    # The embedding calls run in a worker thread; to_thread carries the
+    # scope over, so their tokens are counted against this company.
+    with usage_scope(company_id, "training"):
+        await asyncio.to_thread(
+            PineconeVectorStore.from_documents,
+            documents,
+            embeddings,
+            index_name=settings.PINECONE_INDEX,
+            namespace=company_id,           # each company is fully isolated
+        )
 
     logger.info(
         "store.upsert.done company_id=%s docs=%d",

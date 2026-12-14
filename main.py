@@ -31,6 +31,7 @@ from routers.chat_router import widget_router
 from services.admin.admin_auth import seed_super_admin
 from services.apps_integration import ensure_channel_connection_indexes
 from services.lead_notification_service import ensure_indexes as ensure_lead_notification_indexes
+from services import token_usage_service
 from services.subscription.subscription_service import (
     process_overdue_subscriptions,
     send_ending_soon_reminders,
@@ -88,11 +89,20 @@ async def lifespan(app: FastAPI):
     await seed_super_admin(get_database())
     await ensure_channel_connection_indexes(get_database())
     await ensure_lead_notification_indexes(get_database())
+    await token_usage_service.ensure_indexes(get_database())
     reminder_task = asyncio.create_task(_subscription_reminder_loop())
     overdue_task  = asyncio.create_task(_overdue_check_loop())
+    # Writes buffered per-company token counts to MongoDB every 30 s.
+    usage_task    = asyncio.create_task(token_usage_service.flush_loop(get_database))
     yield
     reminder_task.cancel()
     overdue_task.cancel()
+    usage_task.cancel()
+    # Don't lose the last few seconds of token counts on a normal shutdown.
+    try:
+        await token_usage_service.flush(get_database())
+    except Exception:
+        logger.exception("token_usage.final_flush_failed")
     await close_mongo_connection()
 
 

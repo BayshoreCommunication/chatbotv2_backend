@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Optional
 OnProgress = Callable[[int, str, str, Optional[list[dict]]], Awaitable[None]]
 
 from services.chatbot.llm import llm
+from services.token_usage_service import usage_scope
 from config import settings
 
 from .crawler    import crawl_website
@@ -122,6 +123,22 @@ def check_required_info(entries: list[dict]) -> list[dict]:
 
 
 async def train_company(
+    company_id: str,
+    website_url: str,
+    company_name: str,
+    company_type: str,
+    on_progress: Optional[OnProgress] = None,
+) -> dict[str, Any]:
+    """Runs the training pipeline below with every OpenAI call it makes
+    (fact extraction + embeddings) counted against this company — see
+    services/token_usage_service.py."""
+    with usage_scope(company_id, "training"):
+        return await _train_company(
+            company_id, website_url, company_name, company_type, on_progress,
+        )
+
+
+async def _train_company(
     company_id: str,
     website_url: str,
     company_name: str,

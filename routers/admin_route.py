@@ -29,6 +29,12 @@ from schemas.admin_notification_schema import AdminNotificationsResponse
 from services.admin import admin_service, admin_chat_service, admin_lead_service, admin_notification_service
 from services.admin.admin_auth import signin, get_current_admin, require_super_admin
 from services.chatbot.ws_manager import ws_manager
+from services import token_usage_service
+from model.token_usage_model import (
+    CompanyTokenUsageResponse,
+    TokenUsageOverviewResponse,
+    UsagePeriod,
+)
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -175,6 +181,35 @@ async def get_chat_session(
     if not session:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
     return session
+
+
+# ── OpenAI token usage per company (any staff role) ───────────────────────────
+# Estimated cost, priced when recorded — see services/token_usage_service.py.
+
+@router.get(
+    "/token-usage",
+    response_model=TokenUsageOverviewResponse,
+    summary="Every company's OpenAI token usage and estimated cost for a period",
+)
+async def token_usage_overview(
+    period: UsagePeriod = Query(default="month"),
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    _: dict[str, Any] = Depends(get_current_admin),
+):
+    return await token_usage_service.get_overview(db, period)
+
+
+@router.get(
+    "/token-usage/{company_id}",
+    response_model=CompanyTokenUsageResponse,
+    summary="One company's token usage: today/week/month/year/all-time, by feature, daily and monthly",
+)
+async def company_token_usage(
+    company_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    _: dict[str, Any] = Depends(get_current_admin),
+):
+    return await token_usage_service.get_company_usage(db, company_id)
 
 
 # ── Leads (cross-company, any staff role) ─────────────────────────────────────

@@ -7,6 +7,7 @@ from bson import ObjectId
 from pymongo import ReturnDocument
 
 from services.chatbot.llm import llm
+from services.token_usage_service import usage_scope
 
 logger = logging.getLogger(__name__)
 
@@ -308,7 +309,8 @@ async def maybe_generate_lead_summaries(db: AsyncIOMotorDatabase, company_id: st
             company_id, lead_id, session_id, len(texts),
         )
 
-        summary = await _summarize_conversation(texts)
+        with usage_scope(company_id, "lead_summary"):
+            summary = await _summarize_conversation(texts)
 
         await db["leads"].update_one(
             {"_id": lead_id},

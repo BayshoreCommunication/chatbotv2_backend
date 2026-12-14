@@ -48,6 +48,7 @@ from services.chatbot.ws_manager import ws_manager
 from model.apps_integration_model import ChannelType
 from services.apps_integration import MetaSendError, send_owner_reply_to_channel
 from services.subscription.subscription_service import check_and_count_visitor
+from services.token_usage_service import usage_scope
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 widget_router = APIRouter(prefix="/chatbot", tags=["Widget Chat"])
@@ -351,6 +352,13 @@ async def chat(company_id: str, payload: ChatRequest):
     The agent uses the company's trained Pinecone knowledge base (if trained),
     DuckDuckGo web search, and Wikipedia as fallbacks.
     """
+    # Every OpenAI call this reply makes (agent, tools, knowledge-base search)
+    # is counted against this company — see services/token_usage_service.py.
+    with usage_scope(company_id, "chat"):
+        return await _chat(company_id, payload)
+
+
+async def _chat(company_id: str, payload: ChatRequest) -> ChatResponse:
     t_start = time.monotonic()
 
     # ── Validate message ──────────────────────────────────────────────────────
@@ -584,7 +592,8 @@ async def chat(company_id: str, payload: ChatRequest):
         if _stripped_lower in _SKIP_EXTRACTION_WORDS or len(_stripped_lower) < 4:
             message_lead = LeadInfo()
         else:
-            message_lead = await extract_lead_info_async(payload.message)
+            with usage_scope(company_id, "lead_extraction"):
+                message_lead = await extract_lead_info_async(payload.message)
 
         if message_lead.has_any:
             update_session_lead(
@@ -784,7 +793,8 @@ async def _persist_exchange(
 
         # Reuse extracted lead info from chat() to avoid a second LLM call.
         if lead_info is None:
-            lead_info = await extract_lead_info_async(user_message)
+            with usage_scope(company_id, "lead_extraction"):
+                lead_info = await extract_lead_info_async(user_message)
 
         # ── 2. Build the $set payload ─────────────────────────────────────────
         set_fields: dict = {"updated_at": now}
