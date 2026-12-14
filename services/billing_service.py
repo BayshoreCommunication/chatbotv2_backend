@@ -206,11 +206,20 @@ async def set_default_payment_method(
     payment_method_id: str,
 ) -> dict:
     stripe.api_key = settings.STRIPE_SECRET_KEY
-    customer_id = await _get_customer_id(db, company_id)
+    sub_doc = await db["subscriptions"].find_one(
+        {"company_id": company_id},
+        {"stripe_customer_id": 1, "stripe_subscription_id": 1, "collection_method": 1},
+    )
+    customer_id = (sub_doc or {}).get("stripe_customer_id")
     if not customer_id:
         return {"error": "no_subscription", "detail": "No billing account found."}
 
     try:
+        pm = stripe.PaymentMethod.retrieve(payment_method_id)
+        if getattr(pm, "customer", None) != customer_id:
+            # Never let a company point its billing at another customer's card.
+            return {"error": "no_subscription", "detail": "Payment method not found."}
+
         stripe.Customer.modify(
             customer_id,
             invoice_settings={"default_payment_method": payment_method_id},
@@ -219,10 +228,71 @@ async def set_default_payment_method(
             "billing.payment_methods.default_set company_id=%s payment_method_id=%s",
             company_id, payment_method_id,
         )
-        return {"ok": True}
+
+        sub_id = (sub_doc or {}).get("stripe_subscription_id")
+        if not sub_id:
+            return {"ok": True, "payment_retried": False}
+
+        # Signup saves the card on the Subscription itself
+        # (save_default_payment_method="on_subscription"), and Stripe bills a
+        # subscription's own default_payment_method ahead of the customer's
+        # invoice_settings default — so without this, renewals would keep
+        # charging the old card no matter which one the dashboard marks default.
+        sub = stripe.Subscription.retrieve(sub_id, expand=["latest_invoice"])
+        if getattr(sub, "status", None) in ("canceled", "incomplete_expired"):
+            return {"ok": True, "payment_retried": False}
+        stripe.Subscription.modify(sub_id, default_payment_method=payment_method_id)
+        logger.info(
+            "billing.payment_methods.subscription_default_set company_id=%s sub_id=%s",
+            company_id, sub_id,
+        )
+
+        return _retry_open_invoice(company_id, sub, payment_method_id)
     except stripe.StripeError as e:
         logger.error("billing.payment_methods.default_error company_id=%s error=%s", company_id, e)
         return {"error": "stripe_error", "detail": str(e)}
+
+
+def _retry_open_invoice(company_id: str, sub: Any, payment_method_id: str) -> dict:
+    """
+    A past-due customer who just set a new default card expects to be charged
+    now, not at Stripe's next scheduled retry (which can land after the grace
+    period has already switched their chatbot off). Charge the open invoice on
+    the new card immediately. Success is picked up by the
+    invoice.payment_succeeded webhook, which clears the past-due state. Skipped
+    when automatic payments are off: that customer pays invoices themselves.
+    """
+    if getattr(sub, "status", None) not in ("past_due", "unpaid"):
+        return {"ok": True, "payment_retried": False}
+    if getattr(sub, "collection_method", "charge_automatically") != "charge_automatically":
+        return {"ok": True, "payment_retried": False}
+
+    invoice = getattr(sub, "latest_invoice", None)
+    if not invoice or getattr(invoice, "status", None) != "open":
+        return {"ok": True, "payment_retried": False}
+
+    try:
+        paid = stripe.Invoice.pay(invoice.id, payment_method=payment_method_id, off_session=True)
+        succeeded = getattr(paid, "status", None) == "paid"
+        logger.info(
+            "billing.payment_methods.invoice_retried company_id=%s invoice_id=%s paid=%s",
+            company_id, invoice.id, succeeded,
+        )
+        return {"ok": True, "payment_retried": True, "payment_succeeded": succeeded}
+    except stripe.StripeError as e:
+        # A decline or a 3-D Secure challenge isn't a failure of "set default":
+        # the card is saved and set. Report it so the dashboard can point the
+        # customer at "Pay Now", which can run the authentication step.
+        logger.warning(
+            "billing.payment_methods.invoice_retry_failed company_id=%s invoice_id=%s error=%s",
+            company_id, invoice.id, e,
+        )
+        return {
+            "ok": True,
+            "payment_retried": True,
+            "payment_succeeded": False,
+            "payment_error": getattr(e, "user_message", None) or str(e),
+        }
 
 
 async def create_setup_intent(db: AsyncIOMotorDatabase, company_id: str) -> dict:

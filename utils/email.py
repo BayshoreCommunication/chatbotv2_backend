@@ -407,75 +407,82 @@ async def send_cancellation_received_email(
             raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
 
 
-async def send_payment_due_email(
-    to_email: str, company_name: str, grace_period_end: datetime | None,
+def _payment_failed_html(company_name: str, heading: str, intro: str) -> str:
+    """Shared body for the payment-failed email and its day-3 reminder: no
+    deadline date, just "pay as soon as possible or the chatbot goes off"."""
+    return f"""
+    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #fca5a5;border-radius:8px;">
+        <h2 style="color:#b91c1c;margin-bottom:4px;">{heading}</h2>
+        <p style="color:#6b7280;margin-bottom:24px;">Hi <strong>{company_name}</strong>, {intro}</p>
+
+        <p style="color:#374151;margin-bottom:8px;">Please pay as soon as possible. If payment isn't received, your chatbot will be turned off and will stop answering your visitors' questions.</p>
+        <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">
+        <p style="color:#9ca3af;font-size:12px;">You can pay or update your payment method anytime from your billing settings.</p>
+    </div>
+    """
+
+
+async def _send_resend_email(to_email: str, subject: str, html_body: str) -> None:
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(
+            RESEND_API_URL,
+            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
+            json={
+                "from": settings.RESEND_FROM_EMAIL,
+                "to": [to_email],
+                "subject": subject,
+                "html": html_body,
+            },
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
+
+
+async def send_payment_due_email(to_email: str, company_name: str) -> None:
+    """Sent the moment a payment fails (post-trial or any renewal) — the
+    subscription is now past_due."""
+    await _send_resend_email(
+        to_email,
+        "Action needed: your payment didn't go through",
+        _payment_failed_html(
+            company_name,
+            "Payment failed",
+            "we couldn't collect the payment for your subscription.",
+        ),
+    )
+
+
+async def send_payment_hard_reminder_email(to_email: str, company_name: str) -> None:
+    """Sent 3 days into the grace period — the same message again for a
+    still-unpaid past_due subscription."""
+    await _send_resend_email(
+        to_email,
+        "Reminder: your payment still hasn't gone through",
+        _payment_failed_html(
+            company_name,
+            "Payment still pending",
+            "we still haven't been able to collect the payment for your subscription.",
+        ),
+    )
+
+
+async def send_payment_received_email(
+    to_email: str, company_name: str, amount: float, currency: str,
 ) -> None:
-    """Sent the moment a charge fails (post-trial or any renewal) — the
-    subscription is now past_due. Grace period is still fully open at this
-    point, but the copy must not imply there's no rush."""
-
-    when = grace_period_end.strftime("%B %d, %Y") if grace_period_end else "in a few days"
-    subject = "Action needed: your payment didn't go through"
-
+    """Sent when a past-due subscription is finally paid — confirms the payment
+    and that the chatbot is answering visitors again."""
+    amount_str = f"{amount:,.2f} {currency.upper()}"
     html_body = f"""
     <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #e5e7eb;border-radius:8px;">
-        <h2 style="color:#1f2937;margin-bottom:4px;">Payment failed</h2>
-        <p style="color:#6b7280;margin-bottom:24px;">Hi <strong>{company_name}</strong>, we couldn't charge your card for your subscription.</p>
+        <h2 style="color:#15803d;margin-bottom:4px;">Payment received</h2>
+        <p style="color:#6b7280;margin-bottom:24px;">Hi <strong>{company_name}</strong>, thank you — we've received your payment of <strong>{amount_str}</strong>.</p>
 
-        <p style="color:#374151;margin-bottom:8px;">Please update your payment method by <strong>{when}</strong>. If payment isn't received by then, your chatbot will stop answering your visitors' questions until you pay.</p>
+        <p style="color:#374151;margin-bottom:8px;">Your subscription is active and your chatbot is answering your visitors' questions as usual.</p>
         <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">
-        <p style="color:#9ca3af;font-size:12px;">You can update your payment method anytime from your billing settings.</p>
+        <p style="color:#9ca3af;font-size:12px;">You can see your invoices anytime from your billing settings.</p>
     </div>
     """
-
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(
-            RESEND_API_URL,
-            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
-            json={
-                "from": settings.RESEND_FROM_EMAIL,
-                "to": [to_email],
-                "subject": subject,
-                "html": html_body,
-            },
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
-
-
-async def send_payment_hard_reminder_email(
-    to_email: str, company_name: str, grace_period_end: datetime | None,
-) -> None:
-    """Sent ~3 days into the grace period — a stronger-worded follow-up to
-    send_payment_due_email for a still-unpaid past_due subscription."""
-
-    when = grace_period_end.strftime("%B %d, %Y") if grace_period_end else "in a few days"
-    subject = "Final notice: your chatbot will be turned off soon"
-
-    html_body = f"""
-    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #fca5a5;border-radius:8px;">
-        <h2 style="color:#b91c1c;margin-bottom:4px;">Your chatbot will be turned off</h2>
-        <p style="color:#6b7280;margin-bottom:24px;">Hi <strong>{company_name}</strong>, we still haven't been able to charge your card.</p>
-
-        <p style="color:#374151;margin-bottom:8px;">If payment isn't received by <strong>{when}</strong>, your chatbot will stop answering your visitors' questions. Update your payment method now to avoid any interruption.</p>
-        <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">
-        <p style="color:#9ca3af;font-size:12px;">You can update your payment method anytime from your billing settings.</p>
-    </div>
-    """
-
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(
-            RESEND_API_URL,
-            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
-            json={
-                "from": settings.RESEND_FROM_EMAIL,
-                "to": [to_email],
-                "subject": subject,
-                "html": html_body,
-            },
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
+    await _send_resend_email(to_email, "Payment received: your chatbot is active", html_body)
 
 
 async def send_chatbot_overdue_email(to_email: str, company_name: str) -> None:

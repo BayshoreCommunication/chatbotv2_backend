@@ -7,6 +7,7 @@ Subscription endpoints.
   POST /subscription/create/{company_id}       — custom signup (Stripe Elements, no redirect)
   POST /subscription/change-plan/{company_id}  — switch plan directly (existing card on file)
   POST /subscription/retry-payment/{company_id} — get client_secret to pay an open invoice
+  POST /subscription/auto-payment/{company_id} — turn automatic payments on/off
   POST /subscription/portal/{company_id}       — create Stripe billing portal session
   POST /subscription/cancel/{company_id}       — cancel subscription
   GET  /subscription/{company_id}              — get current subscription status
@@ -37,6 +38,7 @@ from services.subscription.subscription_service import (
     get_subscription,
     handle_webhook_event,
     retry_payment,
+    set_auto_payment,
 )
 
 router = APIRouter(prefix="/subscription", tags=["Subscription"])
@@ -65,6 +67,10 @@ class ChangePlanRequest(BaseModel):
     billing_cycle: str = "monthly"
 
 
+class AutoPaymentRequest(BaseModel):
+    enabled: bool
+
+
 class PortalRequest(BaseModel):
     return_url: str
 
@@ -89,6 +95,8 @@ def _raise_service_error(result: dict) -> None:
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, detail)
     if err == "already_subscribed":
         raise HTTPException(status.HTTP_409_CONFLICT, detail)
+    if err == "no_payment_method":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail)
     raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail)
 
 
@@ -174,6 +182,23 @@ async def retry_payment_route(
     result = await retry_payment(db=db, company_id=company_id)
     _raise_service_error(result)
     return result   # {"ok", "requires_payment", "client_secret", "intent_kind"}
+
+
+# ── POST /subscription/auto-payment/{company_id} ─────────────────────────────
+
+@router.post(
+    "/auto-payment/{company_id}",
+    dependencies=[Depends(require_company_owner)],
+    summary="Turn automatic payments on (charge the default card) or off (pay each invoice manually)",
+)
+async def auto_payment(
+    company_id: str,
+    payload: AutoPaymentRequest,
+    db: AsyncIOMotorDatabase = Depends(get_database),
+):
+    result = await set_auto_payment(db=db, company_id=company_id, enabled=payload.enabled)
+    _raise_service_error(result)
+    return result   # {"ok", "collection_method"}
 
 
 # ── POST /subscription/portal/{company_id} ───────────────────────────────────
@@ -282,6 +307,7 @@ async def get_status(
         payment_amount=doc.get("payment_amount", 0.0),
         currency=doc.get("currency", "usd"),
         cancel_at_period_end=doc.get("cancel_at_period_end", False),
+        collection_method=doc.get("collection_method") or "charge_automatically",
         current_period_start=doc.get("current_period_start"),
         current_period_end=doc.get("current_period_end"),
         trial_end=trial_end,

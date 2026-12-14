@@ -23,6 +23,7 @@ from utils.email import (
     send_chatbot_overdue_email,
     send_payment_due_email,
     send_payment_hard_reminder_email,
+    send_payment_received_email,
     send_plan_changed_email,
     send_subscription_confirmed_email,
     send_subscription_ended_email,
@@ -370,6 +371,7 @@ def _sub_doc_from_stripe(
         "conversation_limit":     CONVERSATION_LIMITS.get(tier),
         "subscription_status":    getattr(sub, "status", "active"),
         "cancel_at_period_end":   getattr(sub, "cancel_at_period_end", False),
+        "collection_method":      getattr(sub, "collection_method", None) or "charge_automatically",
         "canceled_at":            _stripe_ts(getattr(sub, "canceled_at", None)),
         "ended_at":               _stripe_ts(getattr(sub, "ended_at", None)),
         "current_period_start":   period_start,
@@ -1094,6 +1096,66 @@ async def retry_payment(db: AsyncIOMotorDatabase, company_id: str) -> dict:
         return {"error": "stripe_error", "detail": str(e)}
 
 
+# How long a customer with automatic payments off has to pay each invoice
+# before it's overdue (and the GRACE_PERIOD_DAYS clock starts on top of it).
+MANUAL_INVOICE_DAYS_UNTIL_DUE = 7
+
+
+async def set_auto_payment(db: AsyncIOMotorDatabase, company_id: str, enabled: bool) -> dict:
+    """
+    Backs the billing page's "Automatic Payments" toggle. On: Stripe charges
+    the default card each billing period (charge_automatically). Off: Stripe
+    emails an invoice each period instead, payable within
+    MANUAL_INVOICE_DAYS_UNTIL_DUE days (send_invoice). The local doc is
+    written straight away so the toggle reflects the change on the next read;
+    the customer.subscription.updated webhook re-syncs it from Stripe anyway.
+    """
+    stripe.api_key = settings.STRIPE_SECRET_KEY
+    existing = await db["subscriptions"].find_one({"company_id": company_id})
+    if not existing or not existing.get("stripe_subscription_id"):
+        return {"error": "no_subscription", "detail": "No subscription found."}
+
+    sub_id = existing["stripe_subscription_id"]
+    try:
+        sub = stripe.Subscription.retrieve(sub_id)
+        if getattr(sub, "status", None) in ("canceled", "incomplete_expired"):
+            return {"error": "no_subscription", "detail": "No active subscription found."}
+
+        if enabled:
+            # Auto-pay with no card on file would just fail at renewal.
+            has_card = bool(getattr(sub, "default_payment_method", None))
+            if not has_card:
+                customer = stripe.Customer.retrieve(sub.customer)
+                has_card = bool(getattr(customer.invoice_settings, "default_payment_method", None))
+            if not has_card:
+                return {
+                    "error": "no_payment_method",
+                    "detail": "Add a card before turning on automatic payments.",
+                }
+            stripe.Subscription.modify(sub_id, collection_method="charge_automatically")
+            collection_method = "charge_automatically"
+        else:
+            stripe.Subscription.modify(
+                sub_id,
+                collection_method="send_invoice",
+                days_until_due=MANUAL_INVOICE_DAYS_UNTIL_DUE,
+            )
+            collection_method = "send_invoice"
+
+        await db["subscriptions"].update_one(
+            {"company_id": company_id},
+            {"$set": {"collection_method": collection_method, "updated_at": datetime.now(timezone.utc)}},
+        )
+        logger.info(
+            "subscription.auto_payment.set company_id=%s sub_id=%s collection_method=%s",
+            company_id, sub_id, collection_method,
+        )
+        return {"ok": True, "collection_method": collection_method}
+    except stripe.StripeError as e:
+        logger.error("subscription.auto_payment.stripe_error company_id=%s error=%s", company_id, e)
+        return {"error": "stripe_error", "detail": str(e)}
+
+
 async def create_portal_session(
     db: AsyncIOMotorDatabase,
     company_id: str,
@@ -1385,6 +1447,10 @@ async def _on_subscription_upsert(db: AsyncIOMotorDatabase, sub: Any) -> None:
         doc["current_period_end"], doc["current_period_start"],
     )
 
+    # Auto-charged subscriptions start this clock in _on_payment_failed.
+    if effective_status == "past_due" and doc["collection_method"] == "send_invoice":
+        await _start_grace_period_if_needed(db, company_id)
+
     # Welcome/confirmation email — this is what actually fires for the real
     # signup flow (custom Stripe Elements, create_subscription_intent), unlike
     # send_subscription_confirmed_email's other call site in
@@ -1554,6 +1620,23 @@ async def _on_payment_succeeded(db: AsyncIOMotorDatabase, invoice: Any) -> None:
         )
         invalidate_context(company_id)
 
+        # The customer was told their chatbot would be (or has been) turned
+        # off — confirm the payment landed and it's back on. Best-effort.
+        email, company_name = await _get_company_contact(db, company_id)
+        if email:
+            try:
+                await send_payment_received_email(
+                    email,
+                    company_name or "there",
+                    (getattr(invoice, "amount_paid", 0) or 0) / 100,
+                    getattr(invoice, "currency", None) or existing.get("currency") or "usd",
+                )
+                logger.info("payment.succeeded.recovery_email_sent company_id=%s", company_id)
+            except Exception:
+                logger.warning(
+                    "payment.succeeded.recovery_email_failed company_id=%s", company_id, exc_info=True,
+                )
+
     # New billing period (or the subscription's very first invoice, where
     # usage is already 0) — either way, a fresh period starts with a clean
     # visitor count.
@@ -1610,23 +1693,47 @@ async def _on_payment_failed(db: AsyncIOMotorDatabase, invoice: Any) -> None:
     await _sync_users_doc(db, company_id, "past_due", tier, existing.get("current_period_end"))
     await notification_service.create_payment_failed_notification(db, company_id)
 
-    # Best-effort — same reasoning as every other lifecycle email here: don't
-    # let a Resend hiccup turn into a Stripe webhook retry of the whole
-    # handler. Only send on the episode's first failure (claimed above) —
-    # Stripe retries the same invoice multiple times before giving up, and
-    # each of those shouldn't re-send the "payment due" email.
+    # Only email on the episode's first failure (claimed above) — Stripe
+    # retries the same invoice multiple times before giving up, and each of
+    # those shouldn't re-send the "payment due" email.
     if claimed_clock_start:
-        email, company_name = await _get_company_contact(db, company_id)
-        if email:
-            try:
-                grace_period_end = now + timedelta(days=GRACE_PERIOD_DAYS)
-                await send_payment_due_email(email, company_name or "there", grace_period_end)
-            except Exception:
-                logger.warning(
-                    "subscription.payment_failed.email_failed company_id=%s", company_id, exc_info=True,
-                )
+        await _send_payment_due_email_safe(db, company_id)
 
     logger.info("payment.failed.done company_id=%s", company_id)
+
+
+async def _send_payment_due_email_safe(db: AsyncIOMotorDatabase, company_id: str) -> None:
+    """Best-effort — same reasoning as every other lifecycle email here: don't
+    let a Resend hiccup turn into a Stripe webhook retry of the whole handler."""
+    email, company_name = await _get_company_contact(db, company_id)
+    if not email:
+        return
+    try:
+        await send_payment_due_email(email, company_name or "there")
+    except Exception:
+        logger.warning(
+            "subscription.payment_due.email_failed company_id=%s", company_id, exc_info=True,
+        )
+
+
+async def _start_grace_period_if_needed(db: AsyncIOMotorDatabase, company_id: str) -> None:
+    """With automatic payments off (collection_method=send_invoice) nothing is
+    ever charged, so invoice.payment_failed never fires: an unpaid invoice that
+    passes its due date only flips the subscription to past_due via
+    customer.subscription.updated. Start the same grace-period episode
+    _on_payment_failed would have, so the reminder / chatbot-off steps in
+    process_overdue_subscriptions still apply. A no-op when the clock is
+    already running (e.g. _on_payment_failed got there first)."""
+    now = datetime.now(timezone.utc)
+    claimed = await db["subscriptions"].find_one_and_update(
+        {"company_id": company_id, "past_due_since": None},
+        {"$set": {"past_due_since": now}},
+    )
+    if not claimed:
+        return
+    logger.info("subscription.grace_period.started company_id=%s", company_id)
+    await notification_service.create_payment_failed_notification(db, company_id)
+    await _send_payment_due_email_safe(db, company_id)
 
 
 # ── Scheduled reminder: "ends tomorrow" email ────────────────────────────────
@@ -1722,8 +1829,7 @@ async def process_overdue_subscriptions(db: AsyncIOMotorDatabase) -> None:
             logger.warning("subscription.hard_reminder.no_email company_id=%s", company_id)
             continue
         try:
-            grace_period_end = doc["past_due_since"] + timedelta(days=GRACE_PERIOD_DAYS)
-            await send_payment_hard_reminder_email(email, company_name or "there", grace_period_end)
+            await send_payment_hard_reminder_email(email, company_name or "there")
             logger.info("subscription.hard_reminder.sent company_id=%s", company_id)
         except Exception:
             logger.warning(

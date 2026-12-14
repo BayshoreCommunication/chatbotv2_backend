@@ -71,7 +71,9 @@ async def set_default_payment_method(
         db, company_id, payload.payment_method_id,
     )
     _raise_service_error(result)
-    return {"ok": True}
+    # {"ok", "payment_retried", "payment_succeeded"?, "payment_error"?} —
+    # payment_retried is True when a past-due invoice was charged on the new card.
+    return result
 
 
 @router.delete(
