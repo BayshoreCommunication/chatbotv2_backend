@@ -44,13 +44,15 @@ logger = logging.getLogger(__name__)
 # "enterprise" has no fixed price here — it's custom-priced and negotiated
 # directly with sales (see create_checkout_session, which rejects self-serve
 # checkout for that tier with a "contact_sales" error).
+# Ids come from settings (STRIPE_PRICE_* in .env) so test and live mode can
+# each use their own prices without a code change.
 PRICE_MAP: dict[str, str] = {
-    "free:monthly":          "price_1RyxWWFS3P7wS29bZsXvMCOR",
-    "free:annual":           "price_1RyxWWFS3P7wS29bZsXvMCOR",
-    "professional:monthly":  "price_1RyxVtFS3P7wS29b940JDA7E",
-    "professional:annual":   "price_1SRPfGFS3P7wS29b1LEGA6HR",
-    "advanced:monthly":      "price_1RyxUsFS3P7wS29bjiaTZag4",
-    "advanced:annual":       "price_1SRPh0FS3P7wS29bfAjG9QGZ",
+    "free:monthly":          settings.STRIPE_PRICE_FREE,
+    "free:annual":           settings.STRIPE_PRICE_FREE,
+    "professional:monthly":  settings.STRIPE_PRICE_PROFESSIONAL_MONTHLY,
+    "professional:annual":   settings.STRIPE_PRICE_PROFESSIONAL_ANNUAL,
+    "advanced:monthly":      settings.STRIPE_PRICE_ADVANCED_MONTHLY,
+    "advanced:annual":       settings.STRIPE_PRICE_ADVANCED_ANNUAL,
 }
 
 # New brand-new subscriptions to these tiers get a free trial before the

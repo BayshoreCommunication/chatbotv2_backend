@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     PUBLISHABLE_KEY:        str = ""
     STRIPE_SECRET_KEY:      str = ""
     STRIPE_WEBHOOK_SECRET:  str = ""
+    # Price ids per plan. Test-mode and live-mode prices have different ids,
+    # so production sets these to its live prices; the defaults are the
+    # test-mode prices used in development.
+    STRIPE_PRICE_FREE:                  str = "price_1RyxWWFS3P7wS29bZsXvMCOR"
+    STRIPE_PRICE_PROFESSIONAL_MONTHLY:  str = "price_1RyxVtFS3P7wS29b940JDA7E"
+    STRIPE_PRICE_PROFESSIONAL_ANNUAL:   str = "price_1SRPfGFS3P7wS29b1LEGA6HR"
+    STRIPE_PRICE_ADVANCED_MONTHLY:      str = "price_1RyxUsFS3P7wS29bjiaTZag4"
+    STRIPE_PRICE_ADVANCED_ANNUAL:       str = "price_1SRPh0FS3P7wS29bfAjG9QGZ"
 
     # ── Calendly ──────────────────────────────────────────────────────────────
     CALENDLY_API_KEY: str
