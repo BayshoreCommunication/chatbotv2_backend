@@ -18,7 +18,7 @@ import stripe
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import settings
-from services.subscription.subscription_service import PRICE_MAP
+from services.subscription.subscription_service import PRICE_MAP, _invoice_service_period
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,10 @@ def _serialize_invoice(invoice: Any) -> dict:
     # A $0 "subscription_create" invoice is the trial-start invoice Stripe
     # auto-pays immediately — it records the card collection, not a charge.
     is_trial = amount_due == 0 and billing_reason == "subscription_create"
+    # The period this invoice covers (the trial, or the year/month paid for).
+    # invoice.period_start/end are wrong for that: zero-length on the first
+    # invoice, and the previous period on a renewal.
+    period_start, period_end = _invoice_service_period(invoice)
     return {
         "id":                  getattr(invoice, "id", None),
         "created":             getattr(invoice, "created", None),
@@ -104,8 +108,8 @@ def _serialize_invoice(invoice: Any) -> dict:
         "hosted_invoice_url":  getattr(invoice, "hosted_invoice_url", None),
         "tier":                _tier_from_invoice(invoice),
         "billing_reason":      billing_reason,
-        "period_start":        getattr(invoice, "period_start", None),
-        "period_end":          getattr(invoice, "period_end", None),
+        "period_start":        period_start,
+        "period_end":          period_end,
         "is_trial":            is_trial,
     }
 
