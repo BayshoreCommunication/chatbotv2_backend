@@ -617,21 +617,101 @@ async def send_new_lead_email(
             raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
 
 
-async def send_lead_email_otp_email(to_email: str, company_name: str, otp: str) -> None:
-    """Verification code for an extra address an account owner wants new-lead
-    emails sent to (Lead Email Notifications in User Settings)."""
+async def send_lead_email_verify_link_email(
+    to_email: str, company_name: str, verify_link: str, expire_days: int,
+) -> None:
+    """Confirmation link for an extra address a team wants new-lead emails sent
+    to (Lead Email Notifications in User Settings). Opening it adds the address."""
+    from html import escape
+
+    company = escape(company_name)
+    link = escape(verify_link, quote=True)
+    html_body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #e5e7eb;border-radius:8px;">
+        <h2 style="color:#1f2937;margin-bottom:4px;">Confirm this email for lead notifications</h2>
+        <p style="color:#6b7280;margin-bottom:24px;"><strong>{company}</strong> wants to email new leads from their AI assistant to this address. Click the button below to confirm.</p>
+        <a href="{link}"
+           style="display:inline-block;background:#111827;color:#fff;text-decoration:none;padding:12px 28px;border-radius:8px;font-size:14px;font-weight:600;">
+            Confirm &amp; Start Receiving Leads
+        </a>
+        <p style="color:#6b7280;font-size:13px;margin-top:24px;">Or copy this link:<br>
+            <span style="color:#374151;word-break:break-all;">{link}</span>
+        </p>
+        <p style="color:#6b7280;font-size:13px;">This link expires in <strong>{expire_days} days</strong>.</p>
+        <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">
+        <p style="color:#9ca3af;font-size:12px;">If you didn't expect this, you can safely ignore this email — nothing will be sent to you unless the link is opened.</p>
+    </div>
+    """
+    await _send_resend_email(to_email, f"Confirm lead notifications from {company_name}", html_body)
+
+
+async def send_ownership_transferred_email(
+    to_email: str, company_name: str, new_owner_name: str, new_owner_email: str
+) -> None:
+    """Tell the previous owner that an admin took over their account — so a
+    takeover can never happen silently."""
+    from html import escape
+
+    company   = escape(company_name)
+    new_name  = escape(new_owner_name)
+    new_email = escape(new_owner_email)
+    html_body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #e5e7eb;border-radius:8px;">
+        <h2 style="color:#1f2937;margin-bottom:4px;">Account ownership transferred</h2>
+        <p style="color:#374151;margin-bottom:16px;">
+            <strong>{new_name}</strong> ({new_email}), an admin on the <strong>{company}</strong> team,
+            has removed you as the account owner and is now the owner.
+        </p>
+        <p style="color:#374151;margin-bottom:16px;">
+            You have been signed out and can no longer access this dashboard.
+        </p>
+        <p style="color:#6b7280;font-size:13px;">
+            If you did not expect this, contact our support team right away.
+        </p>
+    </div>
+    """
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(
+            RESEND_API_URL,
+            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
+            json={
+                "from": settings.RESEND_FROM_EMAIL,
+                "to": [to_email],
+                "subject": f"Ownership of {company_name} was transferred",
+                "html": html_body,
+            },
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
+
+
+async def send_new_owner_email(to_email: str, member_name: str, company_name: str) -> None:
+    """Tell an admin they've become the account owner (the owner was removed
+    and they were first in the admin list)."""
     from html import escape
 
     html_body = f"""
     <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #e5e7eb;border-radius:8px;">
-        <h2 style="color:#1f2937;margin-bottom:4px;">Verify this email for lead notifications</h2>
-        <p style="color:#6b7280;margin-bottom:24px;"><strong>{escape(company_name)}</strong> wants to send new-lead notifications from their AI assistant to this address. Enter the code below in their dashboard to confirm.</p>
-        <div style="background:#f3f4f6;border-radius:8px;padding:20px;text-align:center;margin-bottom:24px;">
-            <span style="font-size:36px;font-weight:bold;letter-spacing:12px;color:#111827;">{otp}</span>
-        </div>
-        <p style="color:#6b7280;font-size:13px;">This code expires in <strong>10 minutes</strong>. Do not share it with anyone outside your team.</p>
-        <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">
-        <p style="color:#9ca3af;font-size:12px;">If you didn't expect this, you can safely ignore this email — nothing will be sent to you unless the code is entered.</p>
+        <h2 style="color:#1f2937;margin-bottom:4px;">You're now the account owner</h2>
+        <p style="color:#374151;margin-bottom:16px;">
+            Hi <strong>{escape(member_name)}</strong>, the previous owner of <strong>{escape(company_name)}</strong>
+            was removed and you are now the owner.
+        </p>
+        <p style="color:#374151;margin-bottom:16px;">
+            Sign in again with this email address using a sign-in code to continue.
+        </p>
     </div>
     """
-    await _send_resend_email(to_email, "Your lead notification verification code", html_body)
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(
+            RESEND_API_URL,
+            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
+            json={
+                "from": settings.RESEND_FROM_EMAIL,
+                "to": [to_email],
+                "subject": f"You're now the owner of {company_name}",
+                "html": html_body,
+            },
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")

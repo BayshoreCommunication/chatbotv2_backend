@@ -49,6 +49,7 @@ from model.apps_integration_model import ChannelType
 from services.apps_integration import MetaSendError, send_owner_reply_to_channel
 from services.subscription.subscription_service import check_and_count_visitor
 from services.token_usage_service import usage_scope
+from utils.session_guard import session_revoked
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 widget_router = APIRouter(prefix="/chatbot", tags=["Widget Chat"])
@@ -100,6 +101,10 @@ async def _company_id_from_token(token: str) -> str:
     user = await db["users"].find_one({"_id": ObjectId(user_id), "is_active": True})
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+    # The websocket passes its token as ?token=, so the HTTP session guard in
+    # main.py never sees it — apply the same check here.
+    if await session_revoked(db, payload):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Session is no longer valid")
     return str(user["_id"])
 
 

@@ -274,6 +274,7 @@ async def verify_login_otp(db: AsyncIOMotorDatabase, payload: LoginOTPVerifyRequ
             "is_team_member":        True,
             "team_member_email":     team_result["member_email"],
             "team_member_name":      team_result["member_name"],
+            "team_role":             team_result["team_role"],
         }
 
     if not user.get("otp_code"):
@@ -345,10 +346,19 @@ async def refresh_access_token(db: AsyncIOMotorDatabase, token: str) -> dict:
         team_id = claims.get("team_access_id")
         if not team_id or not ObjectId.is_valid(str(team_id)):
             return {"error": "invalid_token"}
-        member = await db["team_access"].find_one({"_id": ObjectId(str(team_id)), "status": "active"}, {"_id": 1})
+        member = await db["team_access"].find_one({"_id": ObjectId(str(team_id)), "status": "active"}, {"role": 1})
         if not member:
             return {"error": "invalid_token"}
+        team_role = member.get("role") or "member"
+    else:
+        team_role = None
 
     claims.pop("exp", None)
     minutes = TEAM_TOKEN_EXPIRE_MINUTES if claims.get("team_member") else None
-    return {"access_token": create_access_token(claims, minutes=minutes), "token_type": "bearer"}
+    # team_role lets the dashboard pick up a promotion/demotion without a
+    # fresh sign-in. The backend never trusts it — it re-reads the role live.
+    return {
+        "access_token": create_access_token(claims, minutes=minutes),
+        "token_type":   "bearer",
+        "team_role":    team_role,
+    }

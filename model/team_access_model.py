@@ -8,6 +8,11 @@ from pydantic import BaseModel, EmailStr, Field
 
 TeamAccessStatus = Literal["pending", "active", "inactive", "revoked"]
 
+# admin  — everything the owner can do, billing included, and can add,
+#          block, remove or change the role of any other team member.
+# member — dashboard only: no billing, no team management.
+TeamRole = Literal["admin", "member"]
+
 
 class TeamAccessModel(BaseModel):
     """
@@ -23,6 +28,7 @@ class TeamAccessModel(BaseModel):
     email: EmailStr
 
     status: TeamAccessStatus = "pending"
+    role:   TeamRole         = "member"
 
     # Verification token sent in the email link
     verify_token: Optional[str] = None
@@ -43,13 +49,22 @@ class TeamAccessResponse(BaseModel):
     name:       str
     email:      str
     status:     TeamAccessStatus
+    role:       TeamRole = "member"
     created_at: datetime
     updated_at: datetime
 
 
 class AddMemberRequest(BaseModel):
-    name:  str      = Field(..., min_length=1, max_length=150)
+    # Optional: the dashboard only asks for an email. Without a name, the part
+    # of the email before "@" is used (see team_access_service.add_team_member).
+    name:  Optional[str] = Field(None, max_length=150)
     email: EmailStr
+    role:  TeamRole = "member"
+
+
+class ChangeRoleRequest(BaseModel):
+    role: TeamRole
+
 
 
 class VerifyTokenRequest(BaseModel):

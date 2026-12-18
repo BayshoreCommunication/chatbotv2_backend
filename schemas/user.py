@@ -68,6 +68,8 @@ class TokenResponse(BaseModel):
     is_team_member: bool = False
     team_member_email: Optional[str] = None
     team_member_name: Optional[str] = None
+    # "admin" or "member" for team-member sessions; null for owners
+    team_role: Optional[str] = None
 
 
 # ── User CRUD Schemas ─────────────────────────────────────────────────────────

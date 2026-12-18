@@ -3,8 +3,13 @@ import logging
 from contextlib import asynccontextmanager
 
 from database import close_mongo_connection, connect_to_mongo, get_database
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from jose import JWTError, jwt as jose_jwt
+
+from config import settings
+from utils.session_guard import session_revoked
 from routers import (
     admin_route,
     appointments_router,
@@ -112,6 +117,31 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.middleware("http")
+async def reject_revoked_sessions(request: Request, call_next):
+    """Turn away tokens whose access has since been taken away — a removed
+    owner (ownership transferred) or a blocked/removed team member — on
+    every endpoint at once. See utils/session_guard.py."""
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        try:
+            claims = jose_jwt.decode(
+                auth_header.split(" ", 1)[1].strip(),
+                settings.SECRET_KEY,
+                algorithms=[settings.ALGORITHM],
+            )
+        except JWTError:
+            claims = None  # malformed/expired — the endpoint itself will reject it
+        if claims and await session_revoked(get_database(), claims):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "This session is no longer valid. Please sign in again."},
+            )
+    return await call_next(request)
+
+
+# Added after the session guard so CORS stays the outermost layer and its
+# headers are on the guard's 401 responses too.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

@@ -19,6 +19,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import settings
 from database import get_database
+from services.team_access_service import get_active_team_role
 
 
 async def _authenticate(
@@ -70,11 +71,16 @@ async def require_company_owner(
     db: AsyncIOMotorDatabase = Depends(get_database),
     authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> str:
-    """The account owner only — team members (whose token carries the owner's
-    id plus a `team_member` claim) can't see or change anything billing."""
+    """The account owner or an admin team member. Plain team members (whose
+    token carries the owner's id plus a `team_member` claim) can't see or
+    change anything billing. The role is read live from the database, so a
+    demoted or removed admin loses access on their next request."""
     claims = await _authenticate(company_id, db, authorization)
     if claims.get("team_member"):
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, detail="Billing is only available to the account owner",
-        )
+        role = await get_active_team_role(db, claims.get("team_access_id"))
+        if role != "admin":
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                detail="Billing is only available to the account owner and admins",
+            )
     return company_id
