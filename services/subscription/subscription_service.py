@@ -119,6 +119,30 @@ def _to_object_id(company_id: str):
         return company_id
 
 
+def _field(obj: Any, key: str) -> Any:
+    """Read a key from a StripeObject or a plain dict; None when absent."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _invoice_subscription_id(invoice: Any) -> str | None:
+    """Subscription id an invoice belongs to.
+
+    Stripe's "Basil" API version (2025-03-31+) removed the top-level
+    `invoice.subscription`; it now lives at
+    `invoice.parent.subscription_details.subscription`. Older API versions
+    still send the top-level field, so check both.
+    """
+    details = _field(_field(invoice, "parent"), "subscription_details")
+    sub = _field(details, "subscription") or _field(invoice, "subscription")
+    if sub is not None and not isinstance(sub, str):
+        sub = _field(sub, "id")   # expanded Subscription object
+    return sub or None
+
+
 _LIVE_STATUSES = ("active", "trialing", "past_due")
 
 
@@ -1578,7 +1602,7 @@ async def _on_payment_succeeded(db: AsyncIOMotorDatabase, invoice: Any) -> None:
         # thing to do is switch the plan now that it's paid.
         await _apply_plan_upgrade(db, invoice)
         return
-    sub_id = getattr(invoice, "subscription", None)
+    sub_id = _invoice_subscription_id(invoice)
     logger.info("payment.succeeded invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
     if not sub_id:
         return
@@ -1666,7 +1690,7 @@ async def _on_trial_will_end(db: AsyncIOMotorDatabase, sub: Any) -> None:
 
 
 async def _on_payment_failed(db: AsyncIOMotorDatabase, invoice: Any) -> None:
-    sub_id = getattr(invoice, "subscription", None)
+    sub_id = _invoice_subscription_id(invoice)
     logger.info("payment.failed invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
     if not sub_id:
         return
