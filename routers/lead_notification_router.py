@@ -7,12 +7,13 @@ anything needs the Advanced plan (reading doesn't, so the dashboard can show
 an upgrade prompt).
 
   GET    /lead-notifications/{company_id}                          — settings
-  PATCH  /lead-notifications/{company_id}/owner                    — signup email on/off
-  POST   /lead-notifications/{company_id}/emails/invite     — add: email a confirmation link
+  POST  /lead-notifications/{company_id}/emails/invite     — add: email a confirmation link
   DELETE /lead-notifications/{company_id}/pending/{id}      — withdraw an unconfirmed invite
   POST   /lead-notifications/verify-link                    — the link was opened (no sign-in)
   DELETE /lead-notifications/{company_id}/emails/{entry_id} — remove one
-  PATCH  /lead-notifications/{company_id}/emails/{entry_id} — on/off
+
+There are no on/off switches: the account email and every confirmed address
+always get lead emails (see lead_notification_service.get_recipients).
 """
 
 from __future__ import annotations
@@ -26,10 +27,6 @@ from routers.company_auth import require_company_access
 from services import lead_notification_service as svc
 
 router = APIRouter(prefix="/lead-notifications", tags=["Lead Notifications"])
-
-
-class EnabledRequest(BaseModel):
-    enabled: bool
 
 
 class InviteRequest(BaseModel):
@@ -93,15 +90,6 @@ async def get_settings(
     return result
 
 
-@router.patch("/{company_id}/owner")
-async def set_owner_enabled(
-    payload: EnabledRequest,
-    company_id: str = Depends(require_advanced_company),
-    db: AsyncIOMotorDatabase = Depends(get_database),
-):
-    return await svc.set_owner_enabled(db, company_id, payload.enabled)
-
-
 @router.post("/{company_id}/emails/invite", status_code=status.HTTP_201_CREATED)
 async def invite_email(
     payload: InviteRequest,
@@ -129,15 +117,3 @@ async def remove_email(
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     _raise(await svc.remove_email(db, company_id, entry_id))
-
-
-@router.patch("/{company_id}/emails/{entry_id}")
-async def set_email_enabled(
-    entry_id: str,
-    payload: EnabledRequest,
-    company_id: str = Depends(require_advanced_company),
-    db: AsyncIOMotorDatabase = Depends(get_database),
-):
-    result = await svc.set_email_enabled(db, company_id, entry_id, payload.enabled)
-    _raise(result)
-    return result["email"]

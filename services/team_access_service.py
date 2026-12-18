@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MEMBERS = 5
 OTP_EXPIRE_MINUTES = 10
+INVITE_EXPIRE_DAYS = 7
 
 
 def _now() -> datetime:
@@ -84,6 +85,20 @@ async def add_team_member(
         status = existing.get("status", "pending")
         if status == "active":
             return {"error": "already_active", "detail": "This member already has active access."}
+        if status == "pending" and _invite_expired(existing):
+            # The old link has run out — adding them again sends a fresh one.
+            token = secrets.token_urlsafe(32)
+            now   = _now()
+            updates = {
+                "verify_token":      token,
+                "verify_expires_at": now + timedelta(days=INVITE_EXPIRE_DAYS),
+                "role":              role,
+                "updated_at":        now,
+            }
+            await db["team_access"].update_one({"_id": existing["_id"]}, {"$set": updates})
+            existing.update(updates)
+            await _send_invite_email(db, owner_id, email, existing.get("name") or name, token)
+            return {"ok": True, "member": _serialize(existing)}
         return {"error": "already_exists", "detail": "A pending invite already exists for this email."}
 
     token = secrets.token_urlsafe(32)
@@ -95,6 +110,7 @@ async def add_team_member(
         "status":       "pending",
         "role":         role,
         "verify_token": token,
+        "verify_expires_at": now + timedelta(days=INVITE_EXPIRE_DAYS),
         "otp_code":     None,
         "otp_expires_at": None,
         "created_at":   now,
@@ -103,10 +119,29 @@ async def add_team_member(
     result = await db["team_access"].insert_one(doc)
     doc["_id"] = result.inserted_id
 
-    owner = await db["users"].find_one({"_id": owner_id}, {"company_name": 1})
-    owner_name   = (owner or {}).get("company_name", "Your team")
-    verify_link  = f"{settings.FRONTEND_URL}/verify-team-access?token={token}"
+    await _send_invite_email(db, owner_id, email, name, token)
+    return {"ok": True, "member": _serialize(doc)}
 
+
+def _invite_expired(member: dict[str, Any]) -> bool:
+    """A pending invite's link lasts INVITE_EXPIRE_DAYS. Invites made before
+    the expiry was stored count from when they were created."""
+    expires = member.get("verify_expires_at")
+    if expires is None and member.get("created_at"):
+        expires = member["created_at"] + timedelta(days=INVITE_EXPIRE_DAYS)
+    if expires is None:
+        return False
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return _now() > expires
+
+
+async def _send_invite_email(
+    db: AsyncIOMotorDatabase, owner_id: ObjectId, email: str, name: str, token: str,
+) -> None:
+    owner = await db["users"].find_one({"_id": owner_id}, {"company_name": 1})
+    owner_name  = (owner or {}).get("company_name", "Your team")
+    verify_link = f"{settings.FRONTEND_URL}/verify-team-access?token={token}"
     try:
         await send_team_access_email(
             to_email=email,
@@ -116,8 +151,6 @@ async def add_team_member(
         )
     except Exception as exc:
         logger.warning("team_access.add.email_failed email=%s error=%s", email, exc)
-
-    return {"ok": True, "member": _serialize(doc)}
 
 
 # ── Public: verify token from email link ──────────────────────────────────────
@@ -132,6 +165,8 @@ async def verify_team_member(db: AsyncIOMotorDatabase, token: str) -> dict:
         return {"error": "inactive", "detail": "Your access is currently disabled by the account owner."}
     if member["status"] == "active":
         return {"ok": True, "already_verified": True, "email": member["email"]}
+    if _invite_expired(member):
+        return {"error": "link_expired", "detail": "This invite link has expired. Ask the account owner or an admin to add you again."}
 
     # The token is kept (not cleared) so opening the link twice — a refresh,
     # a mail scanner, dev double-render — still says "active" instead of
@@ -300,6 +335,7 @@ async def remove_owner(
     if customer_id:
         try:
             import stripe
+            stripe.api_key = settings.STRIPE_SECRET_KEY
             stripe.Customer.modify(customer_id, email=new_email)
         except Exception as exc:
             logger.warning("team_access.remove_owner.stripe_email_failed customer=%s error=%s", customer_id, exc)
@@ -348,41 +384,6 @@ async def revoke_member(
     return {"ok": True}
 
 
-# ── Auth: direct sign-in for a verified team member (no password) ────────────
-
-async def signin_team_member(db: AsyncIOMotorDatabase, email: str) -> dict:
-    """
-    Called from auth_service.signin when the email is not in users.
-    If the email belongs to an ACTIVE team member (email already verified),
-    return the owner's full user document so the caller can issue a JWT.
-    """
-    email  = email.strip().lower()
-    member = await db["team_access"].find_one({"email": email, "status": "active"})
-    if not member:
-        # pending/inactive/revoked — not allowed
-        member_any = await db["team_access"].find_one({"email": email})
-        if member_any:
-            status = member_any.get("status", "unknown")
-            if status == "pending":
-                return {"error": "team_member_not_verified"}
-            if status in ("inactive", "revoked"):
-                return {"error": "account_disabled"}
-        return {"error": "not_team_member"}
-
-    owner = await db["users"].find_one({"_id": ObjectId(str(member["owner_id"]))})
-    if not owner:
-        return {"error": "owner_not_found"}
-
-    return {
-        "ok":             True,
-        "owner":          owner,
-        "member_email":   email,
-        "member_name":    member.get("name", ""),
-        "team_access_id": str(member["_id"]),
-        "team_role":      member.get("role", "member"),
-    }
-
-
 # ── Auth: request OTP for a team member ──────────────────────────────────────
 
 async def request_team_otp(db: AsyncIOMotorDatabase, email: str) -> dict:
@@ -390,9 +391,18 @@ async def request_team_otp(db: AsyncIOMotorDatabase, email: str) -> dict:
     email  = email.strip().lower()
     member = await db["team_access"].find_one({"email": email, "status": "active"})
     if not member:
+        # Tell an invited-but-unverified or blocked member why, instead of
+        # "no account found". A removed (revoked) member is simply unknown.
+        other = await db["team_access"].find_one(
+            {"email": email, "status": {"$in": ["pending", "inactive"]}}, {"status": 1},
+        )
+        if other and other.get("status") == "pending":
+            return {"error": "team_member_not_verified"}
+        if other:
+            return {"error": "account_disabled"}
         return {"error": "not_team_member"}
 
-    otp     = "".join(secrets.choice(string.digits) for _ in range(6))
+    otp     ="".join(secrets.choice(string.digits) for _ in range(6))
     expires = _now() + timedelta(minutes=OTP_EXPIRE_MINUTES)
 
     await db["team_access"].update_one(

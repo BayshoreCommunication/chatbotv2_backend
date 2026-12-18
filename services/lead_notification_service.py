@@ -4,8 +4,8 @@ services/lead_notification_service.py
 Who gets the "new lead" email (Lead Email Notifications in User Settings).
 
 By default only the account owner's signup email does. On the Advanced plan
-the owner can also add up to MAX_EXTRA_EMAILS more addresses and switch any
-address on or off, the signup email included.
+up to MAX_EXTRA_EMAILS more addresses can be added; the signup email and every
+confirmed address always get lead emails (there are no on/off switches).
 
 An address only receives lead emails once it's confirmed: "Add" emails it a
 confirmation link (the invite waits in PENDING_COLLECTION, which expires on
@@ -13,8 +13,7 @@ its own after LINK_EXPIRE_DAYS), and opening that link is what actually adds
 it — the same way team members are invited. Ignore the link and nothing is
 ever sent there.
 
-Saved addresses live in COLLECTION, one document per address. The signup
-email's on/off switch is `users.lead_email_owner_enabled` (missing = on).
+Saved addresses live in COLLECTION, one document per address.
 """
 
 from __future__ import annotations
@@ -68,7 +67,6 @@ def _serialize(doc: dict) -> dict:
         "id":         str(doc["_id"]),
         "email":      doc["email"],
         "verified":   bool(doc.get("verified")),
-        "enabled":    bool(doc.get("enabled", True)),
         "created_at": doc.get("created_at"),
     }
 
@@ -103,7 +101,7 @@ async def _get_owner(db: AsyncIOMotorDatabase, company_id: str) -> dict | None:
         return None
     return await db["users"].find_one(
         {"_id": ObjectId(company_id)},
-        {"email": 1, "company_name": 1, "lead_email_owner_enabled": 1},
+        {"email": 1, "company_name": 1},
     )
 
 
@@ -118,8 +116,6 @@ async def get_settings(db: AsyncIOMotorDatabase, company_id: str) -> dict:
     return {
         "available":     available,
         "owner_email":   owner.get("email"),
-        # Off is only honoured on the Advanced plan (see get_recipients).
-        "owner_enabled": owner.get("lead_email_owner_enabled", True) if available else True,
         "emails":        [_serialize(doc) async for doc in cursor],
         # Invited but the link hasn't been opened yet — no lead emails go here.
         "pending":       await _list_pending(db, company_id),
@@ -141,17 +137,6 @@ async def _list_pending(db: AsyncIOMotorDatabase, company_id: str) -> list[dict]
     return pending
 
 
-# ── Owner email on/off ────────────────────────────────────────────────────────
-
-async def set_owner_enabled(db: AsyncIOMotorDatabase, company_id: str, enabled: bool) -> dict:
-    await db["users"].update_one(
-        {"_id": ObjectId(company_id)},
-        {"$set": {"lead_email_owner_enabled": enabled, "updated_at": _now()}},
-    )
-    logger.info("lead_notifications.owner_toggled company_id=%s enabled=%s", company_id, enabled)
-    return {"ok": True, "owner_enabled": enabled}
-
-
 # ── Extra addresses ───────────────────────────────────────────────────────────
 
 async def remove_email(db: AsyncIOMotorDatabase, company_id: str, entry_id: str) -> dict:
@@ -163,22 +148,6 @@ async def remove_email(db: AsyncIOMotorDatabase, company_id: str, entry_id: str)
         return {"error": "not_found", "detail": "Email not found."}
     logger.info("lead_notifications.email_removed company_id=%s entry_id=%s", company_id, entry_id)
     return {"ok": True}
-
-
-async def set_email_enabled(
-    db: AsyncIOMotorDatabase, company_id: str, entry_id: str, enabled: bool,
-) -> dict:
-    query = _entry_filter(company_id, entry_id)
-    if not query:
-        return {"error": "not_found", "detail": "Email not found."}
-    doc = await db[COLLECTION].find_one_and_update(
-        query,
-        {"$set": {"enabled": enabled, "updated_at": _now()}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not doc:
-        return {"error": "not_found", "detail": "Email not found."}
-    return {"ok": True, "email": _serialize(doc)}
 
 
 async def _check_can_add(

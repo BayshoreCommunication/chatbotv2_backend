@@ -208,8 +208,8 @@ async def request_login_otp(db: AsyncIOMotorDatabase, payload: LoginOTPRequest) 
         team_result = await request_team_otp(db, payload.email)
         if team_result.get("ok"):
             return {"message": f"A sign-in code has been sent to {payload.email}."}
-        if team_result.get("error") == "email_send_failed":
-            return {"error": "email_send_failed"}
+        if team_result.get("error") in ("email_send_failed", "team_member_not_verified", "account_disabled"):
+            return {"error": team_result["error"]}
         return {"error": "account_not_found"}
     if not user.get("is_verified"):
         return {"error": "email_not_verified"}
