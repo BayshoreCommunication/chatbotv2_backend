@@ -143,6 +143,27 @@ def _invoice_subscription_id(invoice: Any) -> str | None:
     return sub or None
 
 
+def _invoice_service_period(invoice: Any) -> tuple[int | None, int | None]:
+    """The billing period an invoice pays for, as (start, end) timestamps.
+
+    For a renewal invoice, `invoice.period_start` / `period_end` are the period
+    that just ENDED (e.g. the trial), not the one being paid for. The new
+    period is on the invoice's subscription line items, so read it there and
+    only fall back to the invoice-level fields when there are no lines.
+    """
+    lines = _field(_field(invoice, "lines"), "data") or []
+    starts, ends = [], []
+    for line in lines:
+        period = _field(line, "period")
+        start, end = _field(period, "start"), _field(period, "end")
+        if start is not None and end is not None:
+            starts.append(start)
+            ends.append(end)
+    if starts:
+        return min(starts), max(ends)
+    return _field(invoice, "period_start"), _field(invoice, "period_end")
+
+
 _LIVE_STATUSES = ("active", "trialing", "past_due")
 
 
@@ -1613,8 +1634,9 @@ async def _on_payment_succeeded(db: AsyncIOMotorDatabase, invoice: Any) -> None:
         return
 
     company_id   = existing["company_id"]
-    period_start = _stripe_ts(getattr(invoice, "period_start", None))
-    period_end   = _stripe_ts(getattr(invoice, "period_end", None))
+    start_ts, end_ts = _invoice_service_period(invoice)
+    period_start = _stripe_ts(start_ts)
+    period_end   = _stripe_ts(end_ts)
     now          = datetime.now(timezone.utc)
 
     was_past_due = existing.get("subscription_status") == "past_due"
