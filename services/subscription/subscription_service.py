@@ -1744,12 +1744,20 @@ async def _on_payment_succeeded(db: AsyncIOMotorDatabase, invoice: Any) -> None:
     if not sub_id:
         return
 
-    # A trial's first invoice is $0 and "paid" the moment the subscription is
-    # created, before any card is confirmed. Nothing was paid, so leave the
-    # status to the customer.subscription.* webhooks (trialing, and no access
-    # until the card is set up) instead of marking the company active and paid.
-    if (getattr(invoice, "amount_paid", 0) or 0) == 0 and getattr(invoice, "billing_reason", None) == "subscription_create":
-        logger.info("payment.succeeded.zero_amount_skipped invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
+    # A $0 invoice means nothing was paid: a trial's first invoice, or a plan
+    # switch during a trial, is $0 and "paid" before any card is confirmed.
+    # Never mark the company active or paid from one; its status comes from
+    # the customer.subscription.* webhooks. Only a $0 renewal still starts a
+    # new usage period.
+    if (getattr(invoice, "amount_paid", 0) or 0) == 0:
+        logger.info(
+            "payment.succeeded.zero_amount invoice_id=%s sub_id=%s reason=%s",
+            getattr(invoice, "id", "?"), sub_id, getattr(invoice, "billing_reason", None),
+        )
+        if getattr(invoice, "billing_reason", None) == "subscription_cycle":
+            renewed = await db["subscriptions"].find_one({"stripe_subscription_id": sub_id}, {"company_id": 1})
+            if renewed:
+                await _reset_usage_for_company(db, renewed["company_id"])
         return
 
     existing = await db["subscriptions"].find_one({"stripe_subscription_id": sub_id})
