@@ -108,14 +108,24 @@ def _apply_free_tier_trial(doc: dict, tier: str) -> None:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+# Customers already confirmed to exist under the current key, so the check
+# costs one Stripe call per customer per process rather than per request.
+_verified_customer_ids: set[str] = set()
+
+
 def _stripe_customer_missing(customer_id: str) -> bool:
     """True if the customer does not exist under the current Stripe key (e.g. a
     test-mode ID left in the database after switching to live) or was deleted."""
+    if customer_id in _verified_customer_ids:
+        return False
     try:
         customer = stripe.Customer.retrieve(customer_id)
-        return bool(getattr(customer, "deleted", False))
     except stripe.InvalidRequestError as e:
         return getattr(e, "code", None) == "resource_missing"
+    if getattr(customer, "deleted", False):
+        return True
+    _verified_customer_ids.add(customer_id)
+    return False
 
 
 async def drop_stale_stripe_customer(
@@ -1317,6 +1327,8 @@ async def get_subscription(
     company_id: str,
 ) -> dict | None:
     doc = await db["subscriptions"].find_one({"company_id": company_id}, {"_id": 0})
+    if doc and await drop_stale_stripe_customer(db, company_id, doc.get("stripe_customer_id")):
+        doc = await db["subscriptions"].find_one({"company_id": company_id}, {"_id": 0})
     logger.info("subscription.get company_id=%s found=%s", company_id, doc is not None)
     return doc
 

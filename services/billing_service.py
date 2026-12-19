@@ -222,6 +222,8 @@ async def set_default_payment_method(
         {"stripe_customer_id": 1, "stripe_subscription_id": 1, "collection_method": 1},
     )
     customer_id = (sub_doc or {}).get("stripe_customer_id")
+    if await drop_stale_stripe_customer(db, company_id, customer_id):
+        customer_id = None
     if not customer_id:
         return {"error": "no_subscription", "detail": "No billing account found."}
 
