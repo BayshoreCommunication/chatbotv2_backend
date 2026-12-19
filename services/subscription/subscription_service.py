@@ -715,20 +715,6 @@ async def create_subscription_intent(
 
         subscription = stripe.Subscription.create(**subscription_kwargs)
 
-        if granting_trial:
-            # Flip the flag the instant a trial is actually granted, not just
-            # on a later free->paid tier transition (_mark_free_trial_used
-            # below never fires for a company that trials straight into a
-            # paid tier, cancels, and re-subscribes — that loophole let the
-            # same company re-trial indefinitely). Done only after Stripe
-            # confirms the subscription was created, so a failed attempt
-            # doesn't burn the company's trial eligibility.
-            await db["subscriptions"].update_one(
-                {"company_id": company_id},
-                {"$set": {"free_trial_used": True}},
-                upsert=True,
-            )
-
         # Stripe's "Basil" API version (2025-03-31+) removed `payment_intent`
         # from Invoice objects (to support partial payments) — the
         # replacement is `confirmation_secret`, which gives the client_secret
@@ -1543,6 +1529,22 @@ async def _on_subscription_upsert(db: AsyncIOMotorDatabase, sub: Any) -> None:
     now = datetime.now(timezone.utc)
     doc = _sub_doc_from_stripe(company_id, sub, tier, billing_cycle, amount, currency)
     doc["updated_at"] = now
+
+    sub_status = getattr(sub, "status", "active")
+    # Stripe marks a new trial "trialing" the moment it is created, before the
+    # customer's card is confirmed (its pending_setup_intent stays open, and a
+    # declined card leaves it open). Until the card is confirmed the company
+    # has not subscribed: store it as "incomplete" so nothing treats it as a
+    # live plan. customer.subscription.updated fires once the setup succeeds
+    # (pending_setup_intent clears) and this handler then stores "trialing".
+    pending_si       = getattr(sub, "pending_setup_intent", None)
+    effective_status = "incomplete" if (sub_status == "trialing" and pending_si) else sub_status
+    doc["subscription_status"] = effective_status
+    if effective_status == "trialing":
+        # The trial is granted once per company, counted from when the card
+        # is confirmed, so a declined card doesn't use it up.
+        doc["free_trial_used"] = True
+
     _mark_free_trial_used(doc, existing_tier, tier)
     _apply_free_tier_trial(doc, tier)
 
@@ -1574,19 +1576,13 @@ async def _on_subscription_upsert(db: AsyncIOMotorDatabase, sub: Any) -> None:
     if existing_tier and existing_tier != tier:
         await _reset_usage_for_company(db, company_id)
 
-    sub_status = getattr(sub, "status", "active")
-    # A trialing subscription keeps a pending_setup_intent until the customer
-    # confirms their card. Don't grant access until then — treat it as
-    # incomplete so is_subscribed stays False. customer.subscription.updated
-    # fires once setup completes (pending_setup_intent clears), re-running
-    # this handler and granting access at the right moment.
-    pending_si      = getattr(sub, "pending_setup_intent", None)
-    effective_status = "incomplete" if (sub_status == "trialing" and pending_si) else sub_status
-
-    await _sync_users_doc(
-        db, company_id, effective_status, tier,
-        doc["current_period_end"], doc["current_period_start"],
-    )
+    # Nothing is paid or confirmed while incomplete, so leave the user's plan
+    # as it was; it is updated once the payment or card setup succeeds.
+    if effective_status != "incomplete":
+        await _sync_users_doc(
+            db, company_id, effective_status, tier,
+            doc["current_period_end"], doc["current_period_start"],
+        )
 
     # Auto-charged subscriptions start this clock in _on_payment_failed.
     if effective_status == "past_due" and doc["collection_method"] == "send_invoice":
@@ -1668,6 +1664,17 @@ async def _on_subscription_deleted(db: AsyncIOMotorDatabase, sub: Any) -> None:
         return
 
     now = datetime.now(timezone.utc)
+    if current_doc and current_doc.get("subscription_status") == "incomplete":
+        # Never confirmed (e.g. a trial whose card was declined and never
+        # retried): the company never had this plan, so there is no access to
+        # take away and no "subscription ended" email to send.
+        await db["subscriptions"].update_one(
+            {"company_id": company_id},
+            {"$set": {"subscription_status": "canceled", "updated_at": now}},
+        )
+        logger.info("subscription.deleted.never_confirmed company_id=%s sub_id=%s", company_id, sub_id)
+        return
+
     await db["subscriptions"].update_one(
         {"company_id": company_id},
         {"$set": {
@@ -1808,6 +1815,10 @@ async def _on_trial_will_end(db: AsyncIOMotorDatabase, sub: Any) -> None:
             company_id = existing["company_id"]
     if not company_id:
         logger.warning("trial_will_end.no_company_id sub_id=%s", sub_id)
+        return
+
+    if getattr(sub, "pending_setup_intent", None):
+        logger.info("trial_will_end.skipped_no_card company_id=%s sub_id=%s", company_id, sub_id)
         return
 
     trial_end = _stripe_ts(getattr(sub, "trial_end", None))
