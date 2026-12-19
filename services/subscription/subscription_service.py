@@ -128,6 +128,17 @@ def _stripe_customer_missing(customer_id: str) -> bool:
     return False
 
 
+def _trial_awaiting_card(sub_id: str) -> bool:
+    """True if the subscription is a trial whose card was never confirmed (its
+    setup intent is still pending, e.g. after a declined card). The company has
+    not finished subscribing, so checkout may be retried with another card."""
+    try:
+        sub = stripe.Subscription.retrieve(sub_id)
+    except stripe.StripeError:
+        return False
+    return sub.status == "trialing" and bool(getattr(sub, "pending_setup_intent", None))
+
+
 async def drop_stale_stripe_customer(
     db: AsyncIOMotorDatabase,
     company_id: str,
@@ -587,6 +598,7 @@ async def create_subscription_intent(
         and existing_sub_id
         and _normalize_tier(existing.get("subscription_tier")) != "free"
         and existing.get("subscription_status") in _LIVE_STATUSES
+        and not _trial_awaiting_card(existing_sub_id)
     ):
         logger.warning(
             "subscription.create_intent.already_subscribed company_id=%s sub_id=%s",
@@ -633,6 +645,31 @@ async def create_subscription_intent(
                             "client_secret":    cs,
                             "requires_payment": True,
                             "intent_kind":      kind,
+                        }
+                elif prev.status == "trialing" and getattr(prev, "pending_setup_intent", None):
+                    # A trial whose card was never confirmed, now being swapped
+                    # for another plan: move that trial onto the new price and
+                    # reuse its pending card setup, rather than leaving it next
+                    # to a second subscription.
+                    updated = stripe.Subscription.modify(
+                        prev.id,
+                        items=[{"id": prev["items"].data[0].id, "price": price_id}],
+                        proration_behavior="none",
+                        metadata={"company_id": company_id, "tier": tier, "billing_cycle": billing_cycle},
+                        expand=["pending_setup_intent"],
+                    )
+                    psi = getattr(updated, "pending_setup_intent", None)
+                    pcs = getattr(psi, "client_secret", None) if psi else None
+                    if pcs:
+                        logger.info(
+                            "subscription.create_intent.trial_plan_swapped company_id=%s sub_id=%s",
+                            company_id, prev.id,
+                        )
+                        return {
+                            "subscription_id":  updated.id,
+                            "client_secret":    pcs,
+                            "requires_payment": True,
+                            "intent_kind":      "setup",
                         }
         except stripe.StripeError as reuse_err:
             logger.warning(
@@ -1685,6 +1722,14 @@ async def _on_payment_succeeded(db: AsyncIOMotorDatabase, invoice: Any) -> None:
     sub_id = _invoice_subscription_id(invoice)
     logger.info("payment.succeeded invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
     if not sub_id:
+        return
+
+    # A trial's first invoice is $0 and "paid" the moment the subscription is
+    # created, before any card is confirmed. Nothing was paid, so leave the
+    # status to the customer.subscription.* webhooks (trialing, and no access
+    # until the card is set up) instead of marking the company active and paid.
+    if (getattr(invoice, "amount_paid", 0) or 0) == 0:
+        logger.info("payment.succeeded.zero_amount_skipped invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
         return
 
     existing = await db["subscriptions"].find_one({"stripe_subscription_id": sub_id})
