@@ -1735,7 +1735,7 @@ async def _on_payment_succeeded(db: AsyncIOMotorDatabase, invoice: Any) -> None:
     # created, before any card is confirmed. Nothing was paid, so leave the
     # status to the customer.subscription.* webhooks (trialing, and no access
     # until the card is set up) instead of marking the company active and paid.
-    if (getattr(invoice, "amount_paid", 0) or 0) == 0:
+    if (getattr(invoice, "amount_paid", 0) or 0) == 0 and getattr(invoice, "billing_reason", None) == "subscription_create":
         logger.info("payment.succeeded.zero_amount_skipped invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
         return
 
