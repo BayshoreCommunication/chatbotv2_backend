@@ -21,7 +21,6 @@ from config import settings
 from services.subscription.subscription_service import (
     PRICE_MAP,
     _invoice_service_period,
-    _invoice_subscription_id,
     drop_stale_stripe_customer,
 )
 
@@ -376,24 +375,9 @@ async def list_invoices(db: AsyncIOMotorDatabase, company_id: str, limit: int = 
     if not customer_id:
         return {"error": "no_subscription", "detail": "No billing account found."}
 
-    sub_doc = await db["subscriptions"].find_one({"company_id": company_id}, {"stripe_subscription_id": 1})
-    current_sub_id = (sub_doc or {}).get("stripe_subscription_id")
-
     try:
         invoices = stripe.Invoice.list(customer=customer_id, limit=limit)
-        # A $0 trial-start row only means something for the current
-        # subscription: earlier attempts (a declined card, a trial that was
-        # restarted) each leave one behind, which would show the same trial
-        # several times.
-        result = [
-            _serialize_invoice(inv) for inv in invoices.data
-            if not (
-                (getattr(inv, "amount_paid", 0) or 0) == 0
-                and getattr(inv, "billing_reason", None) == "subscription_create"
-                and current_sub_id
-                and _invoice_subscription_id(inv) != current_sub_id
-            )
-        ]
+        result   = [_serialize_invoice(inv) for inv in invoices.data]
         logger.info("billing.invoices.listed company_id=%s count=%s", company_id, len(result))
         return {"invoices": result}
     except stripe.StripeError as e:
