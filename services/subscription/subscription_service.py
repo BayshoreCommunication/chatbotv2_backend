@@ -108,6 +108,49 @@ def _apply_free_tier_trial(doc: dict, tier: str) -> None:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _stripe_customer_missing(customer_id: str) -> bool:
+    """True if the customer does not exist under the current Stripe key (e.g. a
+    test-mode ID left in the database after switching to live) or was deleted."""
+    try:
+        customer = stripe.Customer.retrieve(customer_id)
+        return bool(getattr(customer, "deleted", False))
+    except stripe.InvalidRequestError as e:
+        return getattr(e, "code", None) == "resource_missing"
+
+
+async def drop_stale_stripe_customer(
+    db: AsyncIOMotorDatabase,
+    company_id: str,
+    customer_id: str | None,
+) -> bool:
+    """
+    If the stored Stripe customer no longer exists in the current Stripe mode,
+    clear the stored Stripe IDs and mark the subscription canceled, so the
+    company can subscribe again and a fresh customer is created. Returns True
+    when the stored customer was stale.
+    """
+    if not customer_id:
+        return False
+    stripe.api_key = settings.STRIPE_SECRET_KEY
+    if not _stripe_customer_missing(customer_id):
+        return False
+
+    logger.warning(
+        "subscription.stale_customer.cleared company_id=%s customer_id=%s",
+        company_id, customer_id,
+    )
+    await db["subscriptions"].update_one(
+        {"company_id": company_id, "stripe_customer_id": customer_id},
+        {
+            "$set": {
+                "subscription_status": "canceled",
+                "updated_at":          datetime.now(timezone.utc),
+            },
+            "$unset": {"stripe_customer_id": "", "stripe_subscription_id": ""},
+        },
+    )
+    return True
+
 def _stripe_ts(ts: int | None) -> datetime | None:
     if ts is None:
         return None
@@ -522,6 +565,8 @@ async def create_subscription_intent(
         return {"error": "invalid_plan", "detail": f"Unknown plan: {price_key}"}
 
     existing        = await db["subscriptions"].find_one({"company_id": company_id})
+    if await drop_stale_stripe_customer(db, company_id, (existing or {}).get("stripe_customer_id")):
+        existing = await db["subscriptions"].find_one({"company_id": company_id})
     customer_id     = (existing or {}).get("stripe_customer_id")
     existing_sub_id = (existing or {}).get("stripe_subscription_id")
 

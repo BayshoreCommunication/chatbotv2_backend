@@ -18,7 +18,11 @@ import stripe
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import settings
-from services.subscription.subscription_service import PRICE_MAP, _invoice_service_period
+from services.subscription.subscription_service import (
+    PRICE_MAP,
+    _invoice_service_period,
+    drop_stale_stripe_customer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +76,10 @@ async def _get_customer_id(db: AsyncIOMotorDatabase, company_id: str) -> str | N
     sub_doc = await db["subscriptions"].find_one(
         {"company_id": company_id}, {"stripe_customer_id": 1},
     )
-    return (sub_doc or {}).get("stripe_customer_id")
+    customer_id = (sub_doc or {}).get("stripe_customer_id")
+    if await drop_stale_stripe_customer(db, company_id, customer_id):
+        return None
+    return customer_id
 
 
 def _serialize_payment_method(pm: Any, default_id: str | None) -> dict:
