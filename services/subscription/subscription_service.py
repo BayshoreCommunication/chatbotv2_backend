@@ -128,6 +128,17 @@ def _stripe_customer_missing(customer_id: str) -> bool:
     return False
 
 
+def _awaiting_card(sub: Any) -> bool:
+    """A self-serve trial whose card the customer has not confirmed yet (its
+    setup intent is still open, e.g. after a declined card). A trial granted
+    by an admin (metadata granted_trial="true") runs without a card, so it
+    counts as a live trial even though Stripe still attaches a setup intent
+    for the card the customer may add later."""
+    if getattr(sub, "status", None) != "trialing" or not getattr(sub, "pending_setup_intent", None):
+        return False
+    return _read_metadata(sub).get("granted_trial") != "true"
+
+
 def _trial_awaiting_card(sub_id: str) -> bool:
     """True if the subscription is a trial whose card was never confirmed (its
     setup intent is still pending, e.g. after a declined card). The company has
@@ -136,7 +147,7 @@ def _trial_awaiting_card(sub_id: str) -> bool:
         sub = stripe.Subscription.retrieve(sub_id)
     except stripe.StripeError:
         return False
-    return sub.status == "trialing" and bool(getattr(sub, "pending_setup_intent", None))
+    return _awaiting_card(sub)
 
 
 async def drop_stale_stripe_customer(
@@ -646,7 +657,7 @@ async def create_subscription_intent(
                             "requires_payment": True,
                             "intent_kind":      kind,
                         }
-                elif prev.status == "trialing" and getattr(prev, "pending_setup_intent", None):
+                elif _awaiting_card(prev):
                     # A trial whose card was never confirmed, now being swapped
                     # for another plan: move that trial onto the new price and
                     # reuse its pending card setup, rather than leaving it next
@@ -1550,8 +1561,7 @@ async def _on_subscription_upsert(db: AsyncIOMotorDatabase, sub: Any) -> None:
     # has not subscribed: store it as "incomplete" so nothing treats it as a
     # live plan. customer.subscription.updated fires once the setup succeeds
     # (pending_setup_intent clears) and this handler then stores "trialing".
-    pending_si       = getattr(sub, "pending_setup_intent", None)
-    effective_status = "incomplete" if (sub_status == "trialing" and pending_si) else sub_status
+    effective_status = "incomplete" if _awaiting_card(sub) else sub_status
     doc["subscription_status"] = effective_status
     if effective_status == "trialing":
         # The trial is granted once per company, counted from when the card
@@ -1838,7 +1848,7 @@ async def _on_trial_will_end(db: AsyncIOMotorDatabase, sub: Any) -> None:
         logger.warning("trial_will_end.no_company_id sub_id=%s", sub_id)
         return
 
-    if getattr(sub, "pending_setup_intent", None):
+    if _awaiting_card(sub):
         logger.info("trial_will_end.skipped_no_card company_id=%s sub_id=%s", company_id, sub_id)
         return
 
