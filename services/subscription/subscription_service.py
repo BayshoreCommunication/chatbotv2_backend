@@ -1487,6 +1487,19 @@ async def _on_checkout_completed(db: AsyncIOMotorDatabase, session: Any) -> None
 
 async def _on_subscription_upsert(db: AsyncIOMotorDatabase, sub: Any) -> None:
     sub_id   = getattr(sub, "id", "?")
+    # Stripe does not deliver webhooks in order: a late "created" event can
+    # arrive after the "updated" one that confirmed the card. Read the
+    # subscription's current state instead of trusting the event's snapshot.
+    stripe.api_key = settings.STRIPE_SECRET_KEY
+    try:
+        sub = stripe.Subscription.retrieve(sub_id)
+    except stripe.StripeError as e:
+        logger.warning("subscription.upsert.refetch_failed sub_id=%s error=%s — using event payload", sub_id, e)
+    if getattr(sub, "status", None) in ("canceled", "incomplete_expired"):
+        # Ended: customer.subscription.deleted handles that; a late
+        # "updated" event must not undo what it did.
+        logger.info("subscription.upsert.skipped_ended sub_id=%s status=%s", sub_id, sub.status)
+        return
     metadata = _read_metadata(sub)
     logger.info("subscription.upsert sub_id=%s metadata=%s", sub_id, metadata)
 
@@ -1830,6 +1843,13 @@ async def _on_payment_failed(db: AsyncIOMotorDatabase, invoice: Any) -> None:
     sub_id = _invoice_subscription_id(invoice)
     logger.info("payment.failed invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
     if not sub_id:
+        return
+
+    if getattr(invoice, "billing_reason", None) == "subscription_create":
+        # The first payment of a new subscription was declined: the company
+        # never subscribed, so there is no grace period or dunning to start.
+        # The subscription stays incomplete and checkout can be retried.
+        logger.info("payment.failed.first_payment_declined invoice_id=%s sub_id=%s", getattr(invoice, "id", "?"), sub_id)
         return
 
     existing = await db["subscriptions"].find_one({"stripe_subscription_id": sub_id})
