@@ -43,7 +43,7 @@ async def maybe_email_owner_new_lead(
     db: AsyncIOMotorDatabase, company_id: str, session_id: str,
 ) -> None:
     """Email the lead to the company's lead-notification addresses (the signup
-    email, plus any extra verified ones on the Advanced plan — see
+    email, plus any extra verified ones on a paid plan — see
     lead_notification_service.get_recipients) — once per lead, the first time
     it has an email or a phone number. Safe to call on
     every lead update. Never raises — a failed email must not affect the chat."""
@@ -71,7 +71,7 @@ async def maybe_email_owner_new_lead(
 
         recipients, company_name = await get_recipients(db, company_id)
         if not recipients:
-            # Every address is switched off (Advanced plan) — nothing to send.
+            # The account has no email address — nothing to send.
             logger.info("lead.email_no_recipients company_id=%s lead_id=%s", company_id, lead["_id"])
             return
 

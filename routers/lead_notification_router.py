@@ -3,7 +3,7 @@ routers/lead_notification_router.py
 ─────────────────────────────────────
 Lead Email Notifications — where new-lead emails go. The owner and every team
 member (admin or not) can manage them; changing
-anything needs the Advanced plan (reading doesn't, so the dashboard can show
+anything needs a Professional or Advanced plan (reading doesn't, so the dashboard can show
 an upgrade prompt).
 
   GET    /lead-notifications/{company_id}                          — settings
@@ -56,14 +56,14 @@ def _raise(result: dict) -> None:
         )
 
 
-async def require_advanced_company(
+async def require_extra_emails_plan(
     company_id: str = Depends(require_company_access),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ) -> str:
-    if not await svc.has_advanced_plan(db, company_id):
+    if not await svc.has_extra_emails_plan(db, company_id):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
-            "Lead email notifications are available on the Advanced plan.",
+            "Extra lead emails are available on the Professional and Advanced plans.",
         )
     return company_id
 
@@ -93,7 +93,7 @@ async def get_settings(
 @router.post("/{company_id}/emails/invite", status_code=status.HTTP_201_CREATED)
 async def invite_email(
     payload: InviteRequest,
-    company_id: str = Depends(require_advanced_company),
+    company_id: str = Depends(require_extra_emails_plan),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     result = await svc.send_invite(db, company_id, payload.email)
@@ -104,7 +104,7 @@ async def invite_email(
 @router.delete("/{company_id}/pending/{pending_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def cancel_invite(
     pending_id: str,
-    company_id: str = Depends(require_advanced_company),
+    company_id: str = Depends(require_extra_emails_plan),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     _raise(await svc.cancel_invite(db, company_id, pending_id))
@@ -113,7 +113,7 @@ async def cancel_invite(
 @router.delete("/{company_id}/emails/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def remove_email(
     entry_id: str,
-    company_id: str = Depends(require_advanced_company),
+    company_id: str = Depends(require_extra_emails_plan),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     _raise(await svc.remove_email(db, company_id, entry_id))

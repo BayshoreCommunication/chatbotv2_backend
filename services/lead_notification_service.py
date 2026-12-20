@@ -3,8 +3,8 @@ services/lead_notification_service.py
 ───────────────────────────────────────
 Who gets the "new lead" email (Lead Email Notifications in User Settings).
 
-By default only the account owner's signup email does. On the Advanced plan
-up to MAX_EXTRA_EMAILS more addresses can be added; the signup email and every
+By default only the account owner's signup email does. On the Professional
+and Advanced plans up to MAX_EXTRA_EMAILS more addresses can be added; the signup email and every
 confirmed address always get lead emails (there are no on/off switches).
 
 An address only receives lead emails once it's confirmed: "Add" emails it a
@@ -42,7 +42,7 @@ RESEND_COOLDOWN_SECONDS = 60
 # Same tiers as the Apps Integration gate. past_due is included: the chatbot
 # keeps answering (and capturing leads) through the grace period, so the
 # team should keep getting them too.
-_ADVANCED_TIERS = {"advanced", "enterprise"}
+_EXTRA_EMAIL_TIERS = {"professional", "advanced", "enterprise"}
 _ACCESS_STATUSES = {"active", "trialing", "past_due"}
 
 
@@ -85,13 +85,13 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db[PENDING_COLLECTION].create_index("token_hash", sparse=True)
 
 
-async def has_advanced_plan(db: AsyncIOMotorDatabase, company_id: str) -> bool:
+async def has_extra_emails_plan(db: AsyncIOMotorDatabase, company_id: str) -> bool:
     sub = await db["subscriptions"].find_one(
         {"company_id": company_id}, {"subscription_tier": 1, "subscription_status": 1},
     )
     return bool(
         sub
-        and sub.get("subscription_tier") in _ADVANCED_TIERS
+        and sub.get("subscription_tier") in _EXTRA_EMAIL_TIERS
         and sub.get("subscription_status") in _ACCESS_STATUSES
     )
 
@@ -111,7 +111,7 @@ async def get_settings(db: AsyncIOMotorDatabase, company_id: str) -> dict:
     owner = await _get_owner(db, company_id)
     if not owner:
         return {"error": "not_found", "detail": "Account not found."}
-    available = await has_advanced_plan(db, company_id)
+    available = await has_extra_emails_plan(db, company_id)
     cursor = db[COLLECTION].find({"company_id": company_id, "verified": True}).sort("created_at", 1)
     return {
         "available":     available,
@@ -283,15 +283,15 @@ async def _company_name(db: AsyncIOMotorDatabase, company_id: str) -> str:
 
 async def get_recipients(db: AsyncIOMotorDatabase, company_id: str) -> tuple[list[str], str]:
     """Addresses a new-lead email goes to, plus the company name for the
-    greeting. Off the Advanced plan it's always just the signup email —
-    settings saved while on Advanced are kept but ignored until they're back."""
+    greeting. Off a paid plan it's always just the signup email —
+    settings saved while on one are kept but ignored until they're back."""
     owner = await _get_owner(db, company_id)
     if not owner:
         return [], "there"
     company_name = owner.get("company_name") or "there"
     owner_email  = (owner.get("email") or "").lower()
 
-    if not await has_advanced_plan(db, company_id):
+    if not await has_extra_emails_plan(db, company_id):
         return ([owner_email] if owner_email else []), company_name
 
     # There are no on/off switches in the dashboard any more: the account
