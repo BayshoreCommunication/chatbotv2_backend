@@ -84,8 +84,8 @@ class WhatsAppEmbeddedConnectRequest(BaseModel):
     # Empty for the WhatsApp Business app (coexistence / QR code) flow: Meta's
     # finish event only carries waba_id there, so the backend looks the
     # number up on the WABA instead.
-    phone_number_id: str = ""
-    waba_id: str = Field(..., min_length=1)
+    phone_number_id: str = Field(default="", pattern=r"^[0-9]*$")
+    waba_id: str = Field(..., pattern=r"^[0-9]+$")
 
 
 # ── Unified channel connections (Messenger + Instagram) ────────────────────────

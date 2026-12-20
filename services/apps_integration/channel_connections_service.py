@@ -450,26 +450,52 @@ async def subscribe_waba_to_app(waba_id: str, access_token: str) -> None:
         raise MetaSendError(f"Failed to subscribe WhatsApp account {waba_id} to webhooks")
 
 
-async def register_whatsapp_phone_number(phone_number_id: str, access_token: str, pin: str) -> bool:
+# Meta's /register error codes the business can act on, in words safe to show.
+_REGISTRATION_ERROR_MESSAGES = {
+    133005: (
+        "This number already has a two-step verification PIN. Turn off two-step "
+        "verification for it in WhatsApp Manager, then connect again."
+    ),
+    133006: "This number isn't verified yet. Connect again and enter the code Meta sends you.",
+    133008: "Too many PIN attempts for this number. Please wait a while, then connect again.",
+    133009: "Too many PIN attempts for this number. Please wait a while, then connect again.",
+    133015: "This number was just removed from another account. Wait 5 minutes, then connect again.",
+    133016: "Meta has paused setup for this number after too many attempts. Try again in 72 hours.",
+}
+_REGISTRATION_ERROR_FALLBACK = (
+    "Meta couldn't activate this number for sending messages, so it wasn't connected. "
+    "Please try again in a few minutes."
+)
+
+
+async def register_whatsapp_phone_number(phone_number_id: str, access_token: str, pin: str) -> None:
     """A number added as a new number in Embedded Signup must be registered
     with Cloud API before it can send messages. `pin` becomes the number's
-    two-step verification PIN. Numbers from the WhatsApp Business app (QR
-    code) flow are already registered and must skip this. Returns False on
-    failure; the caller logs it rather than failing the whole connect, since
-    a retry of an already-registered number also errors here."""
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.post(
-            f"{GRAPH_API_BASE_URL}/{phone_number_id}/register",
-            headers={"Authorization": f"Bearer {access_token}"},
-            json={"messaging_product": "whatsapp", "pin": pin},
+    two-step verification PIN, or must match it if one is already set.
+    Numbers from the WhatsApp Business app (QR code) flow are already
+    registered and must skip this. Raises ChannelOAuthError with a message
+    safe to show the business."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{GRAPH_API_BASE_URL}/{phone_number_id}/register",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json={"messaging_product": "whatsapp", "pin": pin},
+            )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "whatsapp_connect.register_network_error phone_number_id=%s error=%s",
+            phone_number_id, exc,
         )
+        raise ChannelOAuthError(_REGISTRATION_ERROR_FALLBACK) from exc
     if resp.status_code >= 400:
         logger.warning(
             "whatsapp_connect.register_failed phone_number_id=%s status=%d body=%s",
             phone_number_id, resp.status_code, resp.text,
         )
-        return False
-    return True
+        body = resp.json() if "application/json" in resp.headers.get("content-type", "") else {}
+        code = (body.get("error") or {}).get("code")
+        raise ChannelOAuthError(_REGISTRATION_ERROR_MESSAGES.get(code, _REGISTRATION_ERROR_FALLBACK))
 
 
 async def unsubscribe_page_from_app(page_id: str, page_access_token: str) -> None:
@@ -921,10 +947,11 @@ async def send_owner_reply_to_channel(
 async def connect_whatsapp_embedded(
     db: AsyncIOMotorDatabase, company_id: str, code: str, phone_number_id: str, waba_id: str,
 ) -> ChannelConnectionDoc:
-    """Full Embedded Signup pipeline: code -> token -> subscribe the WABA ->
-    save. `phone_number_id`/`waba_id` come from the frontend's
-    WA_EMBEDDED_SIGNUP postMessage event. The WhatsApp Business app (QR code)
-    flow only sends `waba_id`, so the number is then looked up on the WABA."""
+    """Full Embedded Signup pipeline: code -> token -> confirm the number is
+    on the WABA -> subscribe the WABA -> register the number -> save.
+    `phone_number_id`/`waba_id` come from the frontend's WA_EMBEDDED_SIGNUP
+    postMessage event. `phone_number_id` is empty for the WhatsApp Business
+    app (QR code) flow, where the number is looked up on the WABA instead."""
     try:
         access_token = await _exchange_code_for_short_lived_user_token(code)
     except MetaOAuthExchangeError as exc:
@@ -937,35 +964,50 @@ async def connect_whatsapp_embedded(
     except MetaOAuthExchangeError:
         logger.info("whatsapp_connect.long_lived_exchange_skipped waba_id=%s", waba_id)
 
-    extra_fields: dict[str, Any] = {"waba_id": waba_id}
-    if not phone_number_id:
-        # WhatsApp Business app (QR code) flow: the number is already
-        # registered on the app, so only look it up.
-        phone_number_id = await _fetch_waba_phone_number_id(waba_id, access_token)
-        if not phone_number_id:
+    # `phone_number_id` and `waba_id` come from the browser, so neither is
+    # trusted until Meta confirms, using this login's own token, that the
+    # number is on that account. Without this, anyone could save another
+    # business's phone_number_id and receive its customers' messages.
+    waba_number_ids = await _fetch_waba_phone_number_ids(waba_id, access_token)
+    is_business_app_number = not phone_number_id
+    if is_business_app_number:
+        if not waba_number_ids:
             raise ChannelOAuthError(
                 "WhatsApp connected, but we couldn't find a phone number on that account. "
                 "Please try again."
             )
-        extra_fields["business_app_coexistence"] = True
-    else:
-        # New-number flow: register with Cloud API so the bot can send.
-        # The PIN is kept (encrypted) because Meta asks for it again if the
-        # number is ever re-registered.
-        pin = f"{secrets_module.randbelow(1_000_000):06d}"
-        if await register_whatsapp_phone_number(phone_number_id, access_token, pin):
-            extra_fields["registration_pin"] = encrypt_token(pin)
+        # A coexistence WABA holds the one number that was on the app.
+        phone_number_id = waba_number_ids[0]
+    elif phone_number_id not in waba_number_ids:
+        logger.warning(
+            "whatsapp_connect.number_not_on_waba company_id=%s phone_number_id=%s waba_id=%s",
+            company_id, phone_number_id, waba_id,
+        )
+        raise ChannelOAuthError(
+            "We couldn't confirm that this number belongs to the WhatsApp account you "
+            "selected. Please try connecting again."
+        )
 
     # Required, not best-effort: without this subscription no incoming
     # message ever reaches our webhook, so saving the connection anyway
     # would show "Connected" on a number the bot can never answer.
     try:
         await subscribe_waba_to_app(waba_id, access_token)
-    except MetaSendError as exc:
+    except (MetaSendError, httpx.HTTPError) as exc:
         raise ChannelOAuthError(
             "Couldn't finish connecting WhatsApp — Meta didn't let us subscribe this number "
             "to incoming messages. Please try again."
         ) from exc
+
+    extra_fields: dict[str, Any] = {"waba_id": waba_id}
+    if is_business_app_number:
+        # Already registered on the app — registering it again would fail.
+        extra_fields["business_app_coexistence"] = True
+    else:
+        # Also required: an unregistered number can receive but never send.
+        pin = await _ensure_whatsapp_number_registered(db, phone_number_id, access_token)
+        if pin:
+            extra_fields["registration_pin"] = encrypt_token(pin)
 
     display_name = await _fetch_whatsapp_display_name(phone_number_id, access_token)
 
@@ -976,35 +1018,108 @@ async def connect_whatsapp_embedded(
     )
 
 
-async def _fetch_waba_phone_number_id(waba_id: str, access_token: str) -> str:
-    """The WhatsApp Business app (coexistence) flow's finish event only gives
-    the WABA, so read its phone number here. A coexistence WABA holds the one
-    number that was on the app."""
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
-            f"{GRAPH_API_BASE_URL}/{waba_id}/phone_numbers",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"fields": "id,display_phone_number,verified_name"},
+async def _ensure_whatsapp_number_registered(
+    db: AsyncIOMotorDatabase, phone_number_id: str, access_token: str,
+) -> str | None:
+    """Makes sure a number can send through Cloud API. Returns the PIN it was
+    registered with, to be stored (encrypted) because Meta asks for it again
+    on re-registration, or None if it was registered already. Raises
+    ChannelOAuthError when the number can't be used."""
+    # Checked first because Meta allows only 10 register calls per number in
+    # 72 hours, and reconnecting a working number shouldn't use one up.
+    if await _is_whatsapp_number_registered(phone_number_id, access_token):
+        return None
+    pin = await _saved_registration_pin(db, phone_number_id)
+    if not pin:
+        pin = f"{secrets_module.randbelow(1_000_000):06d}"
+    await register_whatsapp_phone_number(phone_number_id, access_token, pin)
+    return pin
+
+
+async def _is_whatsapp_number_registered(phone_number_id: str, access_token: str) -> bool:
+    """True once Meta reports the number CONNECTED. A failed lookup counts as
+    not registered, so the caller goes on to register it."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{GRAPH_API_BASE_URL}/{phone_number_id}",
+                headers={"Authorization": f"Bearer {access_token}"},
+                params={"fields": "status"},
+            )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "whatsapp_connect.status_lookup_failed phone_number_id=%s error=%s", phone_number_id, exc,
         )
+        return False
+    if resp.status_code >= 400:
+        logger.warning(
+            "whatsapp_connect.status_lookup_failed phone_number_id=%s status=%d body=%s",
+            phone_number_id, resp.status_code, resp.text,
+        )
+        return False
+    return resp.json().get("status") == "CONNECTED"
+
+
+async def _saved_registration_pin(db: AsyncIOMotorDatabase, phone_number_id: str) -> str | None:
+    """The PIN from an earlier registration of this number, if we did it.
+    Only used after the caller has proven it controls the number."""
+    doc = await db[CHANNEL_CONNECTIONS_COLLECTION].find_one(
+        {
+            "channel": ChannelType.whatsapp.value,
+            "external_id": phone_number_id,
+            "registration_pin": {"$exists": True},
+        },
+        {"registration_pin": 1},
+        sort=[("connected_at", -1)],
+    )
+    if not doc:
+        return None
+    try:
+        return decrypt_token(doc["registration_pin"])
+    except TokenEncryptionError:
+        logger.warning("whatsapp_connect.saved_pin_unreadable phone_number_id=%s", phone_number_id)
+        return None
+
+
+async def _fetch_waba_phone_number_ids(waba_id: str, access_token: str) -> list[str]:
+    """IDs of every phone number on a WABA, as seen by `access_token`. Raises
+    ChannelOAuthError if Meta won't list them, which includes the token
+    having no access to that WABA."""
+    failure = "We couldn't read the phone numbers on that WhatsApp account. Please try again."
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{GRAPH_API_BASE_URL}/{waba_id}/phone_numbers",
+                headers={"Authorization": f"Bearer {access_token}"},
+                params={"fields": "id", "limit": 100},
+            )
+    except httpx.HTTPError as exc:
+        logger.warning("whatsapp_connect.phone_lookup_failed waba_id=%s error=%s", waba_id, exc)
+        raise ChannelOAuthError(failure) from exc
     if resp.status_code >= 400:
         logger.warning(
             "whatsapp_connect.phone_lookup_failed waba_id=%s status=%d body=%s",
             waba_id, resp.status_code, resp.text,
         )
-        return ""
-    numbers = resp.json().get("data") or []
-    if len(numbers) > 1:
-        logger.info("whatsapp_connect.multiple_numbers waba_id=%s count=%d", waba_id, len(numbers))
-    return str(numbers[0].get("id", "")) if numbers else ""
+        raise ChannelOAuthError(failure)
+    return [str(n["id"]) for n in resp.json().get("data") or [] if n.get("id")]
 
 
 async def _fetch_whatsapp_display_name(phone_number_id: str, access_token: str) -> str:
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
-            f"{GRAPH_API_BASE_URL}/{phone_number_id}",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"fields": "verified_name,display_phone_number"},
+    """Best-effort — returns "" on any failure, since a missing name must not
+    undo a number that is already subscribed and registered."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{GRAPH_API_BASE_URL}/{phone_number_id}",
+                headers={"Authorization": f"Bearer {access_token}"},
+                params={"fields": "verified_name,display_phone_number"},
+            )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "whatsapp_connect.name_lookup_failed phone_number_id=%s error=%s", phone_number_id, exc,
         )
+        return ""
     if resp.status_code >= 400:
         logger.warning(
             "whatsapp_connect.name_lookup_failed phone_number_id=%s status=%d body=%s",
