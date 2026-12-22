@@ -549,6 +549,27 @@ async def send_visitor_limit_reached_email(to_email: str, company_name: str) -> 
             raise RuntimeError(f"Resend API error {response.status_code}: {response.text}")
 
 
+# Where a lead came from, as the new-lead email names it. Keys are the chat
+# `channel` values; leads saved before the source was recorded have none and
+# came from the website widget.
+_LEAD_SOURCE_LABELS = {
+    "widget":    "Website",
+    "messenger": "Facebook Messenger",
+    "instagram": "Instagram",
+    "whatsapp":  "WhatsApp",
+    "test":      "Dashboard test chat",
+}
+
+
+def lead_source_label(source: str | None) -> str:
+    return _LEAD_SOURCE_LABELS.get(source or "widget", "Website")
+
+
+def new_lead_email_subject(source: str | None, lead_name: str | None, lead_email: str | None, lead_phone: str | None) -> str:
+    who = lead_name or lead_email or lead_phone or "New visitor"
+    return f"New lead from {lead_source_label(source)}: {who}"
+
+
 async def send_new_lead_email(
     to_email: str,
     company_name: str,
@@ -558,20 +579,23 @@ async def send_new_lead_email(
     lead_message: str | None,
     created_at: datetime | None,
     lead_id: str,
+    source: str | None = None,
 ) -> None:
     """Notify the account owner that their chatbot captured a new lead —
-    same fields the dashboard's Leads page shows."""
+    same fields the dashboard's Leads page shows, plus where it came from."""
     from html import escape
 
     def cell(value: str | None) -> str:
         # Lead fields come from website visitors, so escape before putting in HTML.
         return escape(value) if value else '<span style="color:#9ca3af;">N/A</span>'
 
-    subject = f"New lead: {lead_name or lead_email or lead_phone or 'New visitor'}"
+    source_label = lead_source_label(source)
+    subject = new_lead_email_subject(source, lead_name, lead_email, lead_phone)
     leads_link = f"{settings.FRONTEND_URL}/leads?leadId={lead_id}"
     date_label = created_at.strftime("%b %d, %Y %I:%M %p UTC") if created_at else "N/A"
 
     rows = [
+        ("Source", escape(source_label)),
         ("Name", cell(lead_name)),
         ("Email", cell(lead_email)),
         ("Phone", cell(lead_phone)),
@@ -586,8 +610,8 @@ async def send_new_lead_email(
 
     html_body = f"""
     <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:32px;border:1px solid #e5e7eb;border-radius:8px;">
-        <h2 style="color:#1f2937;margin-bottom:4px;">You have a new lead</h2>
-        <p style="color:#6b7280;margin-bottom:24px;">Hi <strong>{escape(company_name)}</strong>, your AI assistant just captured a new visitor's contact details.</p>
+        <h2 style="color:#1f2937;margin-bottom:4px;">New lead from {escape(source_label)}</h2>
+        <p style="color:#6b7280;margin-bottom:24px;">Hi <strong>{escape(company_name)}</strong>, your AI assistant just captured a new visitor's contact details from {escape(source_label)}.</p>
 
         <table style="width:100%;border-collapse:collapse;background:#f9fafb;border-radius:8px;margin-bottom:24px;">
             {rows_html}

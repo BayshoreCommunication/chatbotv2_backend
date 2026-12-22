@@ -616,6 +616,7 @@ async def _chat(company_id: str, payload: ChatRequest) -> ChatResponse:
             tools_used=tools_used,
             lead_info=message_lead,
             visitor_id=payload.visitor_id,
+            channel=payload.channel,
         )
     except Exception:
         logger.exception(
@@ -780,6 +781,7 @@ async def _persist_exchange(
     tools_used: list[str],
     lead_info: LeadInfo | None = None,
     visitor_id: str | None = None,
+    channel: str = "widget",
 ) -> None:
     """
     Upsert this chat exchange into the `chat_sessions` MongoDB collection.
@@ -932,6 +934,9 @@ async def _persist_exchange(
                 "session_id":   session_id,
                 "is_contacted": False,
                 "created_at":   now,
+                # Where the conversation happened (widget / messenger /
+                # instagram / whatsapp / test) — named in the new-lead email.
+                "source":       channel,
             }
             # This turn's inquiry wins; otherwise a brand-new lead picks up the
             # inquiry an earlier turn saved on the session. (A field can't be in

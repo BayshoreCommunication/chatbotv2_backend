@@ -89,6 +89,7 @@ async def maybe_email_owner_new_lead(
                     lead_message=lead.get("message"),
                     created_at=lead.get("created_at"),
                     lead_id=str(lead["_id"]),
+                    source=lead.get("source"),
                 )
                 delivered += 1
             except Exception:
