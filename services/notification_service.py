@@ -7,6 +7,7 @@ from pymongo import ReturnDocument
 
 from model.notification_model import NotificationModel, NotificationType
 from services.chatbot.ws_manager import ws_manager
+from services import push_service
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,16 @@ async def _insert(
         "notifications.created company_id=%s type=%s notification_id=%s lead_id=%s session_id=%s",
         company_id, type_, result.inserted_id, lead_id, session_id,
     )
+
+    # Same notification on the company's phones (mobile app). Runs in the
+    # background, so it never slows down or breaks the caller.
+    try:
+        push_service.send_in_background(
+            db, company_id, title, message,
+            data={"type": type_, "lead_id": lead_id, "session_id": session_id},
+        )
+    except Exception:
+        logger.warning("notifications.mobile_push_failed notification_id=%s", result.inserted_id, exc_info=True)
 
     # Best-effort real-time push to every connected admin-panel tab. Every
     # notification (any company, any type) goes through this one function,

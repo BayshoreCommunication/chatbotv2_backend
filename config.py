@@ -86,5 +86,11 @@ class Settings(BaseSettings):
     SUPER_ADMIN_EMAIL: str = "superadmin@gmail.com"
     SUPER_ADMIN_PASSWORD: str = "superadmin@123"
 
+    # ── App Store / Play Store review login ──────────────────────────────────
+    # Reviewers cannot read our sign-in emails, so this one existing account
+    # gets a fixed 6-digit code instead of an emailed one. Off unless both set.
+    APP_REVIEW_EMAIL: str = ""
+    APP_REVIEW_OTP: str = ""
+
 
 settings = Settings()

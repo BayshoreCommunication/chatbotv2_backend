@@ -36,7 +36,7 @@ from routers.chat_router import widget_router
 from services.admin.admin_auth import seed_super_admin
 from services.apps_integration import ensure_channel_connection_indexes
 from services.lead_notification_service import ensure_indexes as ensure_lead_notification_indexes
-from services import token_usage_service
+from services import push_service, token_usage_service
 from services.subscription.subscription_service import (
     process_overdue_subscriptions,
     send_ending_soon_reminders,
@@ -95,6 +95,7 @@ async def lifespan(app: FastAPI):
     await ensure_channel_connection_indexes(get_database())
     await ensure_lead_notification_indexes(get_database())
     await token_usage_service.ensure_indexes(get_database())
+    await push_service.ensure_indexes(get_database())
     reminder_task = asyncio.create_task(_subscription_reminder_loop())
     overdue_task  = asyncio.create_task(_overdue_check_loop())
     # Writes buffered per-company token counts to MongoDB every 30 s.

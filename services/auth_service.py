@@ -29,6 +29,16 @@ def _otp_matches(stored: str | None, given: str) -> bool:
     return bool(stored) and secrets.compare_digest(str(stored), str(given))
 
 
+def _review_login_otp(email: str) -> str | None:
+    """The fixed code for the app-store review account, or None.
+    Only active when APP_REVIEW_EMAIL and a 6-digit APP_REVIEW_OTP are both set."""
+    review_email = (settings.APP_REVIEW_EMAIL or "").strip().lower()
+    review_otp = (settings.APP_REVIEW_OTP or "").strip()
+    if not review_email or not (len(review_otp) == 6 and review_otp.isdigit()):
+        return None
+    return review_otp if (email or "").strip().lower() == review_email else None
+
+
 # Team-member tokens are short-lived on purpose: they carry the owner's id, so
 # the only point where a revoked/blocked member is re-checked is the refresh
 # call. Two days keeps worst-case access after a revoke small.
@@ -216,13 +226,18 @@ async def request_login_otp(db: AsyncIOMotorDatabase, payload: LoginOTPRequest) 
     if not user.get("is_active", True):
         return {"error": "account_disabled"}
 
-    otp = _generate_otp()
+    review_otp = _review_login_otp(payload.email)
+    otp = review_otp or _generate_otp()
     otp_expires = datetime.now(timezone.utc) + timedelta(minutes=10)
 
     await db["users"].update_one(
         {"_id": user["_id"]},
         {"$set": {"otp_code": otp, "otp_expires_at": otp_expires, "otp_attempts": 0}},
     )
+
+    if review_otp:
+        # App-store review account: the reviewer types the fixed code; no email.
+        return {"message": f"A sign-in code has been sent to {payload.email}."}
 
     try:
         await send_login_otp_email(
